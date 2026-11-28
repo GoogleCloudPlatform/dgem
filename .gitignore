@@ -17,6 +17,7 @@ model/
 server.log
 *.log
 diffgemma.pid
+turbo-fieldfare.pid
 dgem-gateway.pid
 deploy/cloudrun/dgem
 

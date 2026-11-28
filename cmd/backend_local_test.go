@@ -15,11 +15,14 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 )
@@ -253,5 +256,149 @@ func TestValidateLocalBackendURL(t *testing.T) {
 		if got, err := validateLocalBackendURL(in); err == nil {
 			t.Errorf("validateLocalBackendURL(%q) = %q, expected error", in, got)
 		}
+	}
+}
+
+func TestTurboFieldfareLocalBackendAndProxyCompatibility(t *testing.T) {
+	// 1. Gateway proxy timeout must accommodate SSD-streaming multi-read latency (>= 60s).
+	if proxyHTTPClient.Timeout < 60*time.Second {
+		t.Fatalf("proxyHTTPClient.Timeout = %v, want >= 60s for local SSD-streaming reads", proxyHTTPClient.Timeout)
+	}
+
+	// 2. Simulated local turbo-fieldfare HTTP server exposing /v1/models and /v1/systemone.
+	mockTF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models", "/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data": []map[string]string{
+					{"id": "turbo-fieldfare/diffusiongemma-26b-a4b-it", "object": "model", "owned_by": "turbo-fieldfare"},
+				},
+			})
+		case "/v1/chat/completions":
+			contentBytes, _ := json.Marshal(map[string]any{
+				"answers": map[string]any{
+					"safe": map[string]any{
+						"type":          "noul",
+						"label":         "yes",
+						"confidence":    0.9999,
+						"probabilities": map[string]float64{"yes": 0.9999, "no": 0.0001},
+					},
+				},
+				"diagnostics": map[string]any{
+					"engine":      "turbo-fieldfare",
+					"constrained": false,
+					"timing":      map[string]any{"total_ms": 1950.0, "prefill_ms": 1570.0, "denoise_ms": 369.0, "head_ms": 11.0, "reads": 1},
+					"questions": map[string]any{
+						"safe": map[string]any{
+							"entropy":         0.001,
+							"label_mass":      0.64,
+							"argmax_is_label": true,
+							"logprobs":        map[string]float64{"yes": 0.0, "no": -9.21034},
+						},
+					},
+				},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":      "chatcmpl-tf-1",
+				"object":  "chat.completion",
+				"model":   "turbo-fieldfare/diffusiongemma-26b-a4b-it",
+				"choices": []map[string]any{{"index": 0, "message": map[string]string{"role": "assistant", "content": string(contentBytes)}}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockTF.Close()
+
+	backendConfigMu.Lock()
+	origDefB := serveDefaultBackend
+	origLocURL := serveLocalURL
+	origLocMode := serveLocalMode
+	origExplicit := serveExplicitBackends
+	serveDefaultBackend = "local"
+	serveLocalURL = mockTF.URL + "/v1"
+	serveLocalMode = true
+	serveExplicitBackends = nil
+	backendConfigMu.Unlock()
+	defer func() {
+		backendConfigMu.Lock()
+		serveDefaultBackend = origDefB
+		serveLocalURL = origLocURL
+		serveLocalMode = origLocMode
+		serveExplicitBackends = origExplicit
+		backendConfigMu.Unlock()
+	}()
+
+	// Verify backend allow-list accepts "local" for turbo-fieldfare without cloud URLs.
+	avail := configuredBackends()
+	if err := checkRequestedBackend("local", avail); err != nil {
+		t.Fatalf("checkRequestedBackend(local) failed: %v", err)
+	}
+
+	gpuStateMu.Lock()
+	initialCloudRunWarm := lastWarmTimestamp
+	gpuStateMu.Unlock()
+
+	st := CheckHealthAndGPUStatusForBackend(context.Background(), "tester@example.com", "local")
+	if !st.GPUAvailable || st.GPUState != "warm_and_ready" || st.ActiveBackend != "local" {
+		t.Fatalf("unexpected local status for turbo-fieldfare: %+v", st)
+	}
+	if st.Model != "turbo-fieldfare/diffusiongemma-26b-a4b-it" {
+		t.Errorf("local status model = %q, want turbo-fieldfare/diffusiongemma-26b-a4b-it", st.Model)
+	}
+
+	// 3. Concurrent proxy calls under -race to verify lossless logprobs pass through and Cloud Run state stays untouched.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body := []byte(`{"model":"turbo-fieldfare/diffusiongemma-26b-a4b-it","messages":[{"role":"system","content":"{\"questions\":[{\"id\":\"safe\",\"type\":\"boolean\",\"instructions\":\"Safe?\"}]}"},{"role":"user","content":"ls"}]}`)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-DGem-Backend", "local")
+			rec := httptest.NewRecorder()
+			v1ProxyHandler(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("v1ProxyHandler status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+				return
+			}
+			var chatResp struct {
+				Choices []struct {
+					Message struct {
+						Content string `json:"content"`
+					} `json:"message"`
+				} `json:"choices"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &chatResp); err != nil || len(chatResp.Choices) == 0 {
+				t.Errorf("invalid chat completion response: err=%v body=%s", err, rec.Body.String())
+				return
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(chatResp.Choices[0].Message.Content), &parsed); err != nil {
+				t.Errorf("invalid JSON content: %v", err)
+				return
+			}
+			diag, _ := parsed["diagnostics"].(map[string]any)
+			if diag["engine"] != "turbo-fieldfare" {
+				t.Errorf("diagnostics.engine = %v, want turbo-fieldfare", diag["engine"])
+			}
+			qs, _ := diag["questions"].(map[string]any)
+			safeQ, _ := qs["safe"].(map[string]any)
+			lps, _ := safeQ["logprobs"].(map[string]any)
+			if _, ok := lps["no"]; !ok {
+				t.Errorf("expected lossless diagnostics.questions.safe.logprobs.no to pass through, got %+v", lps)
+			}
+		}()
+	}
+	wg.Wait()
+
+	gpuStateMu.Lock()
+	afterCloudRunWarm := lastWarmTimestamp
+	gpuStateMu.Unlock()
+	if !afterCloudRunWarm.Equal(initialCloudRunWarm) {
+		t.Errorf("local turbo-fieldfare proxy mutated Cloud Run lastWarmTimestamp: %v -> %v", initialCloudRunWarm, afterCloudRunWarm)
 	}
 }
