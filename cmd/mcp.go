@@ -1055,7 +1055,15 @@ func CheckHealthAndGPUStatusForBackend(ctx context.Context, userEmail, backendOv
 		if resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Get(healthURL); err == nil {
 			if resp.StatusCode == http.StatusOK {
 				isReady = true
-				detail = fmt.Sprintf("Local diffgemma (Apple Silicon Metal) is Warm & Ready at %s.", targetLocalURL)
+				var ml struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				}
+				if decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ml); decErr == nil && len(ml.Data) > 0 && strings.TrimSpace(ml.Data[0].ID) != "" {
+					modelName = strings.TrimSpace(ml.Data[0].ID)
+				}
+				detail = fmt.Sprintf("Local Apple Silicon Metal engine (%s) is Warm & Ready at %s.", modelName, targetLocalURL)
 			}
 			resp.Body.Close()
 		}

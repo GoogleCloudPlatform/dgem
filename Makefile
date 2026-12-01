@@ -48,19 +48,46 @@ fmt: ## Format Go source code
 	go fmt ./...
 
 clean: ## Remove compiled binaries and temporary artifacts
-	rm -rf bin/ dgem diffgemma.pid dgem-gateway.pid
+	rm -rf bin/ dgem diffgemma.pid turbo-fieldfare.pid dgem-gateway.pid
 
-setup: ## Verify prerequisites and install diffgemma engine
-	./scripts/setup_diffgemma.sh
+# Local Apple Silicon Metal engine selector: diffgemma (default, 32 GB Mac) or turbo-fieldfare (8/16/32 GB Mac SSD-streaming)
+LOCAL_ENGINE ?= diffgemma
 
-download: ## Download the 4-bit DiffusionGemma model pack (mmastrac/diffgemma-26b-a4b-it-q4)
-	./scripts/download_model.sh
+setup: ## Verify prerequisites and install local engine (LOCAL_ENGINE=diffgemma|turbo-fieldfare)
+	@if [ "$(LOCAL_ENGINE)" = "turbo-fieldfare" ]; then \
+		./scripts/setup_turbo_fieldfare.sh; \
+	elif [ "$(LOCAL_ENGINE)" = "diffgemma" ]; then \
+		./scripts/setup_diffgemma.sh; \
+	else \
+		echo "Error: unsupported LOCAL_ENGINE='$(LOCAL_ENGINE)' (expected diffgemma or turbo-fieldfare)"; exit 2; \
+	fi
 
-serve: ## Start the diffgemma server in background (32k context on 127.0.0.1:8080)
-	./scripts/serve.sh
+download: ## Download/verify local model pack (LOCAL_ENGINE=diffgemma|turbo-fieldfare)
+	@if [ "$(LOCAL_ENGINE)" = "turbo-fieldfare" ]; then \
+		./scripts/download_turbo_fieldfare.sh; \
+	elif [ "$(LOCAL_ENGINE)" = "diffgemma" ]; then \
+		./scripts/download_model.sh; \
+	else \
+		echo "Error: unsupported LOCAL_ENGINE='$(LOCAL_ENGINE)' (expected diffgemma or turbo-fieldfare)"; exit 2; \
+	fi
 
-stop: ## Stop the background diffgemma server
-	./scripts/stop_server.sh
+serve: ## Start local engine in background on 127.0.0.1:8080 (LOCAL_ENGINE=diffgemma|turbo-fieldfare)
+	@if [ "$(LOCAL_ENGINE)" = "turbo-fieldfare" ]; then \
+		./scripts/serve_turbo_fieldfare.sh; \
+	elif [ "$(LOCAL_ENGINE)" = "diffgemma" ]; then \
+		./scripts/serve.sh; \
+	else \
+		echo "Error: unsupported LOCAL_ENGINE='$(LOCAL_ENGINE)' (expected diffgemma or turbo-fieldfare)"; exit 2; \
+	fi
+
+stop: ## Stop background local engine (LOCAL_ENGINE=diffgemma|turbo-fieldfare)
+	@if [ "$(LOCAL_ENGINE)" = "turbo-fieldfare" ]; then \
+		./scripts/stop_turbo_fieldfare.sh; \
+	elif [ "$(LOCAL_ENGINE)" = "diffgemma" ]; then \
+		./scripts/stop_server.sh; \
+	else \
+		echo "Error: unsupported LOCAL_ENGINE='$(LOCAL_ENGINE)' (expected diffgemma or turbo-fieldfare)"; exit 2; \
+	fi
 
 DGEM_GATEWAY_PORT ?= 8090
 
@@ -70,18 +97,20 @@ gateway-up: build ## Start the dgem gateway & Decision Studio in background (:80
 gateway-down: ## Stop the background dgem gateway
 	./scripts/stop_gateway.sh
 
-local-up: serve gateway-up ## Start full local stack: diffgemma engine (:8080) + dgem gateway (:8090)
+local-up: serve gateway-up ## Start full local stack: local engine (:8080, LOCAL_ENGINE=diffgemma|turbo-fieldfare) + dgem gateway (:8090)
 
-local-down: gateway-down stop ## Stop full local stack: dgem gateway (:8090) + diffgemma engine (:8080)
+local-down: gateway-down stop ## Stop full local stack: dgem gateway (:8090) + local engine (:8080)
 
-local-status: ## Check running status of local diffgemma (:8080) and dgem gateway (:8090 or DGEM_GATEWAY_PORT)
-	@echo "=== Local DiffusionGemma Services Status ==="
-	@if [ -f diffgemma.pid ] && kill -0 $$(cat diffgemma.pid) 2>/dev/null; then \
+local-status: ## Check running status of local engine (:8080) and dgem gateway (:8090 or DGEM_GATEWAY_PORT)
+	@echo "=== Local DiffusionGemma Services Status (LOCAL_ENGINE=$(LOCAL_ENGINE)) ==="
+	@if [ -f turbo-fieldfare.pid ] && kill -0 $$(cat turbo-fieldfare.pid) 2>/dev/null; then \
+		echo "  • turbo-fieldfare:   RUNNING (PID $$(cat turbo-fieldfare.pid), port 8080)"; \
+	elif [ -f diffgemma.pid ] && kill -0 $$(cat diffgemma.pid) 2>/dev/null; then \
 		echo "  • diffgemma engine:  RUNNING (PID $$(cat diffgemma.pid), port 8080)"; \
 	elif lsof -i :8080 >/dev/null 2>&1; then \
-		echo "  • diffgemma engine:  LISTENING (port 8080, unmanaged PID $$(lsof -t -i :8080 | tr '\n' ' '))"; \
+		echo "  • local engine:      LISTENING (port 8080, unmanaged PID $$(lsof -t -i :8080 | tr '\n' ' '))"; \
 	else \
-		echo "  • diffgemma engine:  STOPPED"; \
+		echo "  • local engine:      STOPPED"; \
 	fi
 	@if [ -f dgem-gateway.pid ] && kill -0 $$(cat dgem-gateway.pid) 2>/dev/null; then \
 		echo "  • dgem gateway:      RUNNING (PID $$(cat dgem-gateway.pid), port $(DGEM_GATEWAY_PORT))"; \
@@ -91,10 +120,10 @@ local-status: ## Check running status of local diffgemma (:8080) and dgem gatewa
 		echo "  • dgem gateway:      STOPPED"; \
 	fi
 	@echo ""
-	@if curl -s -m 1 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then \
-		echo "  ✓ diffgemma API:     http://127.0.0.1:8080/v1 (ready)"; \
+	@if curl -sf -m 1 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then \
+		echo "  ✓ Local Engine API:  http://127.0.0.1:8080/v1 (ready)"; \
 	else \
-		echo "  ✗ diffgemma API:     offline"; \
+		echo "  ✗ Local Engine API:  offline"; \
 	fi
 	@if curl -s -m 1 http://127.0.0.1:$(DGEM_GATEWAY_PORT)/health >/dev/null 2>&1; then \
 		echo "  ✓ Decision Studio:   http://localhost:$(DGEM_GATEWAY_PORT) (ready)"; \
