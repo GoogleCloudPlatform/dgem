@@ -82,11 +82,11 @@ evaluated:
 
 For local offline policy development on macOS (without Docker or cloud GPUs), `dgem` supports two Apple Silicon Metal engines selectable via `LOCAL_ENGINE`. Apple Silicon Metal latency is for local development only and does not transfer to cloud NVIDIA serving.
 
-| Local tier | Engine (`LOCAL_ENGINE`) | Weight pack (disk) | Resident `phys_footprint` | 256-tok warm p50 (M5) | Minimum Mac RAM | Notes |
+| Local tier | Engine (`LOCAL_ENGINE`) | Weight pack (disk) | Combined `phys_footprint` | ~265-tok warm p50 (M5) | Minimum Mac RAM | Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **8–16 GB Mac** | `turbo-fieldfare` (`slots=16`) | `.gturbo` (`13.31 GiB`) | **`~2.08 GiB`** (`0` swaps) | `~2.0–2.9 s` | **8 GB** | SSD-streaming Metal 4 (built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0); text-only. |
-| **24–32 GB Mac (low RAM)** | `turbo-fieldfare` (`slots=128`) | `.gturbo` (`13.31 GiB`) | **`~9.57 GiB`** (`0` swaps) | `~1.9–2.3 s` | **16–24 GB** | ~2× less RAM than `diffgemma`; avoid `slots=32`/`64` (cache thrashing). |
-| **32 GB+ Mac (default)** | `diffgemma` (`--ctx 32768`) | `.dgq` (`18.84 GiB`) | `~20–21.3 GiB` | `~1.9–2.3 s` | **32 GB** | Resident Rust + Metal engine (`mmastrac/diffgemma`); supports prefix KV reuse across repeated schema calls. |
+| **8–16 GB Mac** | `turbo-fieldfare` (`slots=16`) | `.gturbo` (`13.31 GiB`) | **`~2.46 GiB`** (`1.96` probe + `0.50` adapter; `0` swaps) | `~3.07 s` (`4.22 s` cold) | **8 GB** | SSD-streaming Metal 4 (built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0); text-only. |
+| **24–32 GB Mac (low RAM)** | `turbo-fieldfare` (`slots=128`) | `.gturbo` (`13.31 GiB`) | **`~11.46 GiB`** (`11.00` probe + `0.46` adapter) | **`~2.20 s`** (`2.43 s` diverse) | **16–24 GB** | `~8–10 GiB` less RAM than `diffgemma`; avoid `slots=32`/`64` (cache thrashing). |
+| **32 GB+ Mac (default)** | `diffgemma` (`--ctx 32768`) | `.dgq` (`18.84 GiB`) | `~20–21.3 GiB` | `~2.27 s` | **32 GB** | Resident Rust + Metal engine (`mmastrac/diffgemma`); supports prefix KV reuse across repeated schema calls. |
 
 Setup, `.gturbo` shard-by-shard repack steps, and macOS prerequisites: [Step 1: Run on Your Laptop](laptop.md) and [Apple Silicon Engine Reference](../reference/metal-engine.md).
 

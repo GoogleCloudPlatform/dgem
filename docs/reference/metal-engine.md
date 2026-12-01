@@ -26,11 +26,11 @@ In early structured-decision schemas, binary decisions were labeled with the neo
 
 [DiffusionGemma](https://gemma.ai/models/diffusiongemma/)'s full-precision BF16 checkpoint is ~50 GB. On Apple Silicon, choose between two local Metal engines via `LOCAL_ENGINE`:
 
-| Local Engine (`LOCAL_ENGINE`) | Weight Pack (On Disk) | `phys_footprint` (`footprint -p`) | Warm 256-tok p50 (M5) | Minimum Mac RAM | Best Fit |
+| Local Engine (`LOCAL_ENGINE`) | Weight Pack (On Disk) | Combined `phys_footprint` (`footprint -p`) | Warm ~265-tok p50 (M5) | Minimum Mac RAM | Best Fit |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`turbo-fieldfare` — Tier A (`slots=16`)** | `.gturbo` (`13.31 GiB`) | **`~2.08 GiB`** (`0` swaps) | `~2.0–2.9 s` | **8 GB** | **8 GB & 16 GB MacBooks** (impossible with resident 26B packs) |
-| **`turbo-fieldfare` — Tier B (`slots=128`)** | `.gturbo` (`13.31 GiB`) | **`~9.57 GiB`** (`0` swaps) | `~1.9–2.3 s` | **16–24 GB** | **24–32 GB Macs** (~2× less RAM than `diffgemma`, comparable/faster single-read speed) |
-| **`diffgemma` (default)** | `.dgq` (`18.84 GiB`) | `~20.0–21.3 GiB` (at `--ctx 16384`–`32768`) | `~1.9–2.3 s` *(faster with shared prefix KV reuse)* | **32 GB** | **32 GB+ Macs** running repeated calls over a shared prompt prefix |
+| **`turbo-fieldfare` — Tier A (`slots=16`)** | `.gturbo` (`13.31 GiB`) | **`~2.46 GiB`** (`1.96` probe + `0.50` adapter; `0` swaps) | `~3.07 s` (`4.22 s` cold) | **8 GB** | **8 GB & 16 GB MacBooks** (impossible with resident 26B packs) |
+| **`turbo-fieldfare` — Tier B (`slots=128`)** | `.gturbo` (`13.31 GiB`) | **`~11.46 GiB`** (`11.00` probe + `0.46` adapter) | **`~2.20 s`** (`2.43 s` diverse) | **16–24 GB** | **24–32 GB Macs** (`~8–10 GiB` less RAM than `diffgemma`, faster on cold/diverse prompts) |
+| **`diffgemma` (default)** | `.dgq` (`18.84 GiB`) | `~20.0–21.3 GiB` (at `--ctx 16384`–`32768`) | `~2.27 s` *(faster with shared prefix KV reuse)* | **32 GB** | **32 GB+ Macs** running macOS 15 or repeated calls over a shared prompt prefix |
 
 ### Unified Memory Budgeting (`diffgemma`, 32 GB+ Macs)
 
@@ -68,8 +68,8 @@ The canonical 4-bit `.dgq` pack (`mmastrac/diffgemma-26b-a4b-it-q4`) keeps preci
    LOCAL_ENGINE=turbo-fieldfare TURBO_FIELDFARE_MODEL_DIR=model/diffgemma.gturbo make download
    ```
 4. **Use bimodal cache slots (`16` or `128`) — avoid `32` and `64`:**
-   * **`--expert-cache-slots 16`** (`~2.08 GiB`): recommended for **8 GB and 16 GB Macs**.
-   * **`--expert-cache-slots 128`** (`~9.57 GiB`): recommended for **24 GB and 32 GB Macs**.
+   * **`--expert-cache-slots 16`** (`~2.46 GiB` combined / `~1.96 GiB` probe): recommended for **8 GB and 16 GB Macs**.
+   * **`--expert-cache-slots 128`** (`~11.46 GiB` combined / `~11.00 GiB` probe): recommended for **24 GB and 32 GB Macs**.
    * **Avoid `32` and `64`:** intermediate slot counts thrash on 256-token prefills without saving SSD reads. `scripts/serve_turbo_fieldfare.sh` auto-selects `16` (`<= 16 GB` host RAM) or `128` (`>= 24 GB` host RAM) when `TURBO_FIELDFARE_SLOTS` is unset and warns if `32` or `64` is passed.
 5. **Keep `--prefill-chunk-tokens 256`:** Chunking prefill at 256 tokens (the script default) halves SSD expert reads per prompt compared to smaller chunks.
 6. **Tokenizer & port-8080 checks:** `scripts/serve_turbo_fieldfare.sh` automatically resolves the `.gturbo` pack's bundled `<model>/tokenizer/` directory (including `chat_template.jinja`) and checks for existing listeners on `:8080` before launching. If `:8080` is occupied by another local service, override with `TURBO_FIELDFARE_ADDR=127.0.0.1:8081` and pass `-u http://127.0.0.1:8081/v1` (or `DGEM_LOCAL_URL=http://127.0.0.1:8081/v1`).

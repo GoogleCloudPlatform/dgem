@@ -18,7 +18,7 @@ Pick the option that matches your hardware.
 Pick the local engine that matches your Mac's unified memory:
 
 - **32 GB+ Macs (default — `LOCAL_ENGINE=diffgemma`):** resident 4-bit `.dgq` pack (`~18.8 GiB` weights / `~20–21 GiB` working set).
-- **8 GB, 16 GB, or 32 GB Macs (`LOCAL_ENGINE=turbo-fieldfare`):** SSD-streaming Metal 4 engine built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare) (Apache-2.0). Uses **`~2.1 GiB` RAM** at `slots=16` (unlocking 8 GB and 16 GB Macs) or **`~9.6 GiB` RAM** at `slots=128` on 24–32 GB Macs (~2× less RAM than `diffgemma`).
+- **8 GB, 16 GB, or 32 GB Macs (`LOCAL_ENGINE=turbo-fieldfare`):** SSD-streaming Metal 4 engine built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare) (Apache-2.0). Uses **`~2.5 GiB` RAM** combined (`~2.0 GiB` Swift probe + `~0.5 GiB` HTTP adapter) at `slots=16` (unlocking 8 GB and 16 GB Macs) or **`~11.5 GiB` RAM** combined at `slots=128` on 24–32 GB Macs (`~8–10 GiB` less RAM than `diffgemma`).
 
 ```bash
 # Default (32 GB+ Mac, diffgemma)
