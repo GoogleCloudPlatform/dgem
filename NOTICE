@@ -1,0 +1,39 @@
+dgem
+Copyright 2026 Google LLC
+
+This product includes software developed at Google LLC (https://github.com/GoogleCloudPlatform/dgem),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Software Attributions
+================================================================================
+
+1. TurboFieldfare (drumih/turbo-fieldfare)
+   Source:  https://github.com/drumih/turbo-fieldfare
+   License: Apache License, Version 2.0
+   Usage:   dgem's optional local Apple Silicon SSD-streaming Metal 4 integration
+            (LOCAL_ENGINE=turbo-fieldfare, scripts/turbo_fieldfare_server.py,
+            scripts/*_turbo_fieldfare.sh, and Apple Silicon setup documentation)
+            targets TurboFieldfare's Swift + Metal 4 runtime and .gturbo format.
+            TurboFieldfare source code is not redistributed in this repository;
+            users building or distributing a TurboFieldfare binary must preserve
+            its Apache-2.0 LICENSE and THIRD_PARTY_NOTICES.md.
+
+2. diffgemma (mmastrac/diffgemma)
+   Source:  https://github.com/mmastrac/diffgemma
+   License: See upstream repository license terms.
+   Usage:   dgem's default local Apple Silicon Metal integration
+            (LOCAL_ENGINE=diffgemma, scripts/setup_diffgemma.sh,
+            scripts/download_model.sh, scripts/serve.sh). Not redistributed in
+            this repository.
+
+3. vLLM Structured Server Reference
+   Source:  https://github.com/vllm-project/vllm
+   License: Apache License, Version 2.0
+   Usage:   deploy/cloudrun/server/structured_server.py is maintained as the
+            upstream vLLM example (structured_server.upstream.py) plus
+            deploy/cloudrun/server/dgem.patch.
+
+Model weights (including Google DiffusionGemma checkpoints and third-party
+quantizations) are not included in this repository and remain governed by their
+respective upstream license terms.

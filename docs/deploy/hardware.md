@@ -78,6 +78,18 @@ evaluated:
 | **Cloud TPU v5e ×8** (`v5litepod-8`, 128 GB HBM) | Google JAX (`gemma/diffusion`, text-only, batch 1) | ~715–730 ms device time per read (~1,180 ms at 4k tokens); ~22× slower than RTX PRO 6000 FP8 + CUDA graphs | Not recommended |
 | **Cloud TPU v6e ×4** (`v6e-4`, 128 GB HBM) | `vllm-torchtpu` (BF16, TP=4) | Default runner rejects diffusion models; V2 runner loads but fails on the first decision (`TPUModelRunner` lacks V2 `ModelState` hooks) | Cannot serve without an upstream runner port |
 
+## Local Apple Silicon tiers (development & offline evaluation)
+
+For local offline policy development on macOS (without Docker or cloud GPUs), `dgem` supports two Apple Silicon Metal engines selectable via `LOCAL_ENGINE`. Apple Silicon Metal latency is for local development only and does not transfer to cloud NVIDIA serving.
+
+| Local tier | Engine (`LOCAL_ENGINE`) | Weight pack (disk) | Resident `phys_footprint` | 256-tok warm p50 (M5) | Minimum Mac RAM | Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **8–16 GB Mac** | `turbo-fieldfare` (`slots=16`) | `.gturbo` (`13.31 GiB`) | **`~2.08 GiB`** (`0` swaps) | `~2.0–2.9 s` | **8 GB** | SSD-streaming Metal 4 (built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0); text-only. |
+| **24–32 GB Mac (low RAM)** | `turbo-fieldfare` (`slots=128`) | `.gturbo` (`13.31 GiB`) | **`~9.57 GiB`** (`0` swaps) | `~1.9–2.3 s` | **16–24 GB** | ~2× less RAM than `diffgemma`; avoid `slots=32`/`64` (cache thrashing). |
+| **32 GB+ Mac (default)** | `diffgemma` (`--ctx 32768`) | `.dgq` (`18.84 GiB`) | `~20–21.3 GiB` | `~1.9–2.3 s` | **32 GB** | Resident Rust + Metal engine (`mmastrac/diffgemma`); supports prefix KV reuse across repeated schema calls. |
+
+Setup, `.gturbo` shard-by-shard repack steps, and macOS prerequisites: [Step 1: Run on Your Laptop](laptop.md) and [Apple Silicon Engine Reference](../reference/metal-engine.md).
+
 ## What was not measured and multi-GPU limits
 
 - **Untested GPUs:** H200 (8-GPU machine shape only on Vertex serving) and B200 / other datacenter Blackwell cards have

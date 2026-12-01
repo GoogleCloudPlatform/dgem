@@ -15,15 +15,29 @@ Pick the option that matches your hardware.
 
 ### Option A: Mac with Apple Silicon (Metal), no Docker or cloud
 
+Pick the local engine that matches your Mac's unified memory:
+
+- **32 GB+ Macs (default — `LOCAL_ENGINE=diffgemma`):** resident 4-bit `.dgq` pack (`~18.8 GiB` weights / `~20–21 GiB` working set).
+- **8 GB, 16 GB, or 32 GB Macs (`LOCAL_ENGINE=turbo-fieldfare`):** SSD-streaming Metal 4 engine built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare) (Apache-2.0). Uses **`~2.1 GiB` RAM** at `slots=16` (unlocking 8 GB and 16 GB Macs) or **`~9.6 GiB` RAM** at `slots=128` on 24–32 GB Macs (~2× less RAM than `diffgemma`).
+
 ```bash
-make setup       # check prerequisites
-make download    # 4-bit model pack, ~18.8 GB
-make local-up    # diffgemma engine on :8080 + dgem gateway and Decision Studio on :8090
+# Default (32 GB+ Mac, diffgemma)
+make setup       # check prerequisites and install diffgemma
+make download    # 4-bit model pack, ~18.8 GiB
+make local-up    # local engine on :8080 + dgem gateway and Decision Studio on :8090
 make local-status
+
+# Or 8 / 16 / 32 GB Mac (SSD-streaming Metal 4 via turbo-fieldfare; requires macOS 26+ / Swift 6.2+)
+LOCAL_ENGINE=turbo-fieldfare make setup
+LOCAL_ENGINE=turbo-fieldfare make download
+LOCAL_ENGINE=turbo-fieldfare make local-up   # auto-selects slots=16 (<=16 GB) or 128 (>=24 GB)
+LOCAL_ENGINE=turbo-fieldfare make local-status
 ```
 
-A 32 GB Mac works with the recommended context size; memory budgeting, the engine's own API and troubleshooting
-are in the [Apple Silicon engine reference](../reference/metal-engine.md). Stop everything with `make local-down`.
+Both engines expose the same `http://127.0.0.1:8080/v1` decision contract, so `dgem decide`, `dgem serve`,
+Decision Studio, and `dgem mcp --local` work identically. Memory budgeting, `.gturbo` shard-by-shard repack steps,
+and troubleshooting are in the [Apple Silicon engine reference](../reference/metal-engine.md). Stop everything with
+`make local-down` (or `LOCAL_ENGINE=turbo-fieldfare make local-down`).
 
 ### Option B: Linux or Windows workstation with an NVIDIA GPU (Docker)
 
