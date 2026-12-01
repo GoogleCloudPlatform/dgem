@@ -111,6 +111,7 @@ class _MockWorker:
             {
                 "prompt_len": len(prompt_tokens),
                 "canvas_len": len(canvas_tokens),
+                "canvas_tokens": list(canvas_tokens),
                 "mask_rows": list(mask_rows),
                 "candidate_token_ids": [list(c) for c in candidate_token_ids],
             }
@@ -382,6 +383,46 @@ class TestTurboFieldfareServer(unittest.TestCase):
         t.join(timeout=5)
         self.assertTrue(done.is_set())
         self.assertEqual(infer_result["code"], 200)
+
+    def test_canvas_step_64_and_fixed_seed_token_defaults(self) -> None:
+        # Schema intentionally omits seed_token and has only 1 short boolean question.
+        code, parsed = self._req(
+            "POST",
+            "/v1/systemone",
+            {
+                "schema": {
+                    "instructions": "Check safety.",
+                    "questions": [{"id": "safe", "type": "boolean", "instructions": "Safe?"}],
+                    "samples": 1,
+                },
+                "state": "ls -la",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(parsed["diagnostics"]["seed_token"], "fixed")
+        self.assertEqual(len(self.worker.calls), 1)
+        call = self.worker.calls[0]
+        self.assertEqual(call["canvas_len"], 64)
+        for row in call["mask_rows"]:
+            self.assertEqual(call["canvas_tokens"][row], self.ss.PAD)
+
+        # Explicit seed_token="random" is still honored when requested by the caller.
+        code, parsed_rand = self._req(
+            "POST",
+            "/v1/systemone",
+            {
+                "schema": {
+                    "instructions": "Check safety.",
+                    "seed_token": "random",
+                    "questions": [{"id": "safe", "type": "boolean", "instructions": "Safe?"}],
+                    "samples": 1,
+                },
+                "state": "ls -la",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(parsed_rand["diagnostics"]["seed_token"], "random")
+        self.assertEqual(self.worker.calls[-1]["canvas_len"], 64)
 
 
 if __name__ == "__main__":
