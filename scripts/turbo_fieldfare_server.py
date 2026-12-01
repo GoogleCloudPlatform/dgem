@@ -282,6 +282,11 @@ class TurboFieldfareEngine:
         self._tls = threading.local()
 
         ss.ARGS = types.SimpleNamespace(model=model_id, constrained=False)
+        # Match DiffusionGemma's native 64-token diffusion block (structured_server.py defaults
+        # to CANVAS_STEP=16, which causes causal +1 shift collapse without vLLM self_conditioning)
+        # and default omitted seed_token to "fixed" (PAD=0) for deterministic slot reads.
+        ss.CANVAS_STEP = 64
+        ss.DEFAULT_SEED_TOKEN = "fixed"
         ss.init_tokenizer(tokenizer)
         ss.one_read = self._one_read
         ss.one_read_continuation = self._one_read_continuation
