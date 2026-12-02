@@ -51,51 +51,56 @@ clean: ## Remove compiled binaries and temporary artifacts
 	rm -rf bin/ dgem diffgemma.pid turbo-fieldfare.pid dgem-gateway.pid
 
 # Local Apple Silicon Metal engine selector:
-#   auto (default): turbo-fieldfare on macOS 26+ Apple Silicon (Metal 4, bimodal slots=16/128), diffgemma on macOS 15
+#   auto (default): turbo-fieldfare on macOS 26+ Apple Silicon when probe + .gturbo pack are installed,
+#                   otherwise diffgemma (preserving fresh quickstarts & macOS 15 support)
 #   turbo-fieldfare: explicit SSD-streaming Metal 4 engine (8/16/32 GB Macs)
 #   diffgemma: explicit resident Rust + Metal engine (32 GB+ Macs)
 LOCAL_ENGINE ?= auto
+export LOCAL_ENGINE
 
 setup: ## Verify prerequisites and install local engine (LOCAL_ENGINE=auto|turbo-fieldfare|diffgemma)
-	@ENGINE="$$(LOCAL_ENGINE="$(LOCAL_ENGINE)" ./scripts/detect_local_engine.sh)"; \
-	echo "==> Resolved LOCAL_ENGINE=$$ENGINE (requested: $(LOCAL_ENGINE))"; \
-	if [ "$$ENGINE" = "turbo-fieldfare" ]; then \
-		./scripts/setup_turbo_fieldfare.sh; \
-	else \
-		./scripts/setup_diffgemma.sh; \
-	fi
+	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
+	echo "==> Resolved LOCAL_ENGINE=$$ENGINE (requested: $$LOCAL_ENGINE)"; \
+	case "$$ENGINE" in \
+		turbo-fieldfare) ./scripts/setup_turbo_fieldfare.sh ;; \
+		diffgemma) ./scripts/setup_diffgemma.sh ;; \
+		*) echo "Error: unexpected engine '$$ENGINE'" >&2; exit 2 ;; \
+	esac
 
 download: ## Download/verify local model pack (LOCAL_ENGINE=auto|turbo-fieldfare|diffgemma)
-	@ENGINE="$$(LOCAL_ENGINE="$(LOCAL_ENGINE)" ./scripts/detect_local_engine.sh)"; \
-	echo "==> Resolved LOCAL_ENGINE=$$ENGINE (requested: $(LOCAL_ENGINE))"; \
-	if [ "$$ENGINE" = "turbo-fieldfare" ]; then \
-		./scripts/download_turbo_fieldfare.sh; \
-	else \
-		./scripts/download_model.sh; \
-	fi
+	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
+	echo "==> Resolved LOCAL_ENGINE=$$ENGINE (requested: $$LOCAL_ENGINE)"; \
+	case "$$ENGINE" in \
+		turbo-fieldfare) ./scripts/download_turbo_fieldfare.sh ;; \
+		diffgemma) ./scripts/download_model.sh ;; \
+		*) echo "Error: unexpected engine '$$ENGINE'" >&2; exit 2 ;; \
+	esac
 
 serve: ## Start local engine in background on 127.0.0.1:8080 (LOCAL_ENGINE=auto|turbo-fieldfare|diffgemma)
-	@ENGINE="$$(LOCAL_ENGINE="$(LOCAL_ENGINE)" ./scripts/detect_local_engine.sh)"; \
-	echo "==> Resolved LOCAL_ENGINE=$$ENGINE (requested: $(LOCAL_ENGINE))"; \
-	if [ "$$ENGINE" = "turbo-fieldfare" ]; then \
-		./scripts/serve_turbo_fieldfare.sh; \
-	else \
-		./scripts/serve.sh; \
-	fi
+	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
+	echo "==> Resolved LOCAL_ENGINE=$$ENGINE (requested: $$LOCAL_ENGINE)"; \
+	case "$$ENGINE" in \
+		turbo-fieldfare) ./scripts/serve_turbo_fieldfare.sh ;; \
+		diffgemma) ./scripts/serve.sh ;; \
+		*) echo "Error: unexpected engine '$$ENGINE'" >&2; exit 2 ;; \
+	esac
 
 stop: ## Stop background local engine (LOCAL_ENGINE=auto|turbo-fieldfare|diffgemma)
-	@ENGINE="$$(LOCAL_ENGINE="$(LOCAL_ENGINE)" ./scripts/detect_local_engine.sh)"; \
-	if [ "$(LOCAL_ENGINE)" = "auto" ]; then \
+	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
+	if [ -z "$$LOCAL_ENGINE" ] || [ "$$LOCAL_ENGINE" = "auto" ]; then \
 		STOPPED=0; \
 		if [ -f turbo-fieldfare.pid ]; then ./scripts/stop_turbo_fieldfare.sh; STOPPED=1; fi; \
 		if [ -f diffgemma.pid ]; then ./scripts/stop_server.sh; STOPPED=1; fi; \
 		if [ "$$STOPPED" = "0" ]; then \
-			if [ "$$ENGINE" = "turbo-fieldfare" ]; then ./scripts/stop_turbo_fieldfare.sh; else ./scripts/stop_server.sh; fi; \
+			./scripts/stop_turbo_fieldfare.sh; \
+			./scripts/stop_server.sh; \
 		fi; \
-	elif [ "$$ENGINE" = "turbo-fieldfare" ]; then \
-		./scripts/stop_turbo_fieldfare.sh; \
 	else \
-		./scripts/stop_server.sh; \
+		case "$$ENGINE" in \
+			turbo-fieldfare) ./scripts/stop_turbo_fieldfare.sh ;; \
+			diffgemma) ./scripts/stop_server.sh ;; \
+			*) echo "Error: unexpected engine '$$ENGINE'" >&2; exit 2 ;; \
+		esac; \
 	fi
 
 DGEM_GATEWAY_PORT ?= 8090
@@ -111,8 +116,8 @@ local-up: serve gateway-up ## Start full local stack: local engine (:8080, LOCAL
 local-down: gateway-down stop ## Stop full local stack: dgem gateway (:8090) + local engine (:8080)
 
 local-status: ## Check running status of local engine (:8080) and dgem gateway (:8090 or DGEM_GATEWAY_PORT)
-	@ENGINE="$$(LOCAL_ENGINE="$(LOCAL_ENGINE)" ./scripts/detect_local_engine.sh)"; \
-	echo "=== Local DiffusionGemma Services Status (LOCAL_ENGINE=$(LOCAL_ENGINE) -> $$ENGINE) ==="
+	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
+	echo "=== Local DiffusionGemma Services Status (LOCAL_ENGINE=$$LOCAL_ENGINE -> $$ENGINE) ==="
 	@if [ -f turbo-fieldfare.pid ] && kill -0 $$(cat turbo-fieldfare.pid) 2>/dev/null; then \
 		echo "  • turbo-fieldfare:   RUNNING (PID $$(cat turbo-fieldfare.pid), port 8080)"; \
 	elif [ -f diffgemma.pid ] && kill -0 $$(cat diffgemma.pid) 2>/dev/null; then \
