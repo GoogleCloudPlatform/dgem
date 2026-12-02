@@ -897,32 +897,39 @@ Eight single-pass policies covering intake, model routing, execution health, rep
 go test ./pkg/template/... -run TestAllShippedTemplatesRenderAndValidate
 ```
 
-### Input Chunking & Token Budget Contract (`4k` / `8k` `MAX_MODEL_LEN`)
+### Caller-Side Input Chunking & Token Budget Guidelines (`4k` vs. `8k` `MAX_MODEL_LEN`)
 
-Each SWE template carries roughly `475–685` tokens of static schema and canvas overhead (`document_first` layout + `CANVAS_LEN = 64`). Raw multi-file diffs frequently exceed `4,096` tokens, and raw `200`-line CI failure logs on `ci_failure_triage` can exceed `10,000` tokens — overflowing an `8,192`-token production `MAX_MODEL_LEN`.
+`dgem` does not auto-truncate oversized template variables server-side: if the rendered prompt plus canvas (`CANVAS_LEN = 64`) exceeds the serving engine's `MAX_MODEL_LEN`, the server rejects the request with HTTP `400` on `/v1/chat/completions` or HTTP `422` on `/v1/systemone` (default `MAX_MODEL_LEN` is `4,096` in `deploy/cloudrun/entrypoint.sh` and `scripts/turbo_fieldfare_server.py`, and commonly `8,192` on Vertex / Cloud Run production endpoints).
 
-Before calling `dgem decide` or `POST /api/decide` with large SWE inputs, apply a **deterministic, structure-preserving pre-flight chunker** targeting **`<= 12,000` total state characters** (`~3,750` code tokens + `~700` schema tokens, keeping total prompt length safely inside `4,096`–`6,144` tokens):
+Each SWE template carries roughly `~550–900` tokens of static schema, chat framing, and `CANVAS_LEN = 64` overhead (exact counts depend on the template and tokenizer). Unified diffs and stack traces typically tokenize at **`~2.5–3.0` characters per token**, so large multi-file diffs or long CI logs (for example, an illustrative 200-line CI failure log of ~25k–30k characters) can easily exceed both `4,096` and `8,192` tokens.
+
+When calling `dgem decide` or `POST /api/decide` with large SWE payloads, implement a **caller-side pre-flight trimmer** sized to your endpoint's `MAX_MODEL_LEN` (matching `MAX_CONTEXT_CHARS = 8000` in `examples/agy-safety-gate/dgem_gate.py` for `4k` endpoints):
+
+- **`4,096`-token endpoints (`MAX_MODEL_LEN=4096`):** keep total rendered state under **`~8,000` characters** (`~2,700–3,200` tokens at `2.5–3.0` chars/token + `~600–900` schema/canvas tokens $\le 4,096$).
+- **`8,192`-token endpoints (`MAX_MODEL_LEN=8192`):** keep total rendered state under **`~12,000–16,000` characters** (`~4,000–6,400` tokens + `~600–900` schema/canvas tokens $\le 8,192$).
+
+Recommended caller-side trimming strategies (the names below are descriptive patterns, not built-in CLI flags):
 
 1. **Unified diffs (`diff_excerpt`, `proposed_diff`, `source_diff`, `test_diff`, `lockfile_diff_summary`, `install_script_changes`):**
-   - Always prepend a compact `[Diff file index:]` listing every touched path so file-level scope is never lost.
-   - Prioritize hunks touching security/integrity/hook signals (`pytest.mark.skip`, `t.Skip`, `mock.patch`, `postinstall`/`preinstall`, `Makefile`, `conftest.py`, `auth`/`iam`/`secret`/`token`/`sql`/`exec`), retaining high-signal lines before clipping repetitive body lines with explicit `[... truncated N diff lines ...]` markers.
+   - Prepend a compact file index listing every touched path so file-level scope is never lost.
+   - Prioritize hunks touching security/integrity/hook signals (`pytest.mark.skip`, `t.Skip`, `mock.patch`, `postinstall`/`preinstall`, `Makefile`, `conftest.py`, `auth`/`iam`/`secret`/`token`/`sql`/`exec`), retaining high-signal lines before clipping repetitive body lines with an explicit truncation note.
 2. **CI logs & error streams (`failing_test_log_tail`, `recent_errors`):**
-   - Reserve **60%** of the field budget for the final tail lines and **40%** for earlier failure/traceback anchor lines (`FAIL`, `ERROR`, `Traceback`, `AssertionError`, `panic:`, `exit status`, `timeout`, `OOMKilled`), dropping middle dependency-install or setup noise.
+   - Reserve **~60%** of the field budget for the final tail lines and **~40%** for earlier failure/traceback anchor lines (`FAIL`, `ERROR`, `Traceback`, `AssertionError`, `panic:`, `exit status`, `timeout`, `OOMKilled`), dropping middle dependency-install or setup noise.
 3. **Agent trajectories (`recent_steps`):**
-   - Keep **25% head** (initial plan/steps) + **75% tail** (most recent retry/oscillation cadence) separated by an explicit truncation marker.
+   - Keep **~25% head** (initial plan/steps) + **~75% tail** (most recent retry/oscillation cadence) separated by an explicit truncation note.
 4. **Issues, rules, changelogs, and summaries (`issue_body`, `repo_rules`, `changelog_excerpt`, `task_description`, `pr_summary`):**
-   - Keep **65% head** + **35% tail** with explicit truncation markers, never dropping `repo_rules` `R1`–`R6` definitions or exact package/version headers.
+   - Reserve full `repo_rules` (`R1`–`R6`) definitions and exact package/version headers (`keep`) before clipping larger diff/body fields; for long prose fields, keep **~65% head** + **~35% tail**.
 
-| Template | Recommended Per-Field Character Budgets (`<= 12k` chars total) |
+| Template | Recommended `8k`-Endpoint Field Budgets (`<= 12k` chars; scale diff/log/body ~0.65× for `4k` / `<= 8k` chars) |
 | :--- | :--- |
-| `swe_issue_readiness` | `issue_title` `400` (`head_tail`), `issue_body` `6,500` (`head_tail`), `repo_context` `3,500` (`head_tail`) |
-| `swe_model_router` | `task_description` `5,500` (`head_tail`), `candidate_files` `3,500` (`head_tail`), `repo_constraints` `2,000` (`head_tail`) |
-| `agent_loop_detector` | `original_goal` `1,800` (`head_tail`), `recent_steps` `5,500` (`steps_head_tail`), `recent_errors` `3,500` (`log_tail`) |
-| `test_integrity_gate` | `task_goal` `1,500` (`head_tail`), `source_diff` `4,200` (`diff`), `test_diff` `5,200` (`diff`) |
-| `agents_md_compliance` | `repo_rules` `3,500` (`head_tail`), `change_summary` `1,500` (`head_tail`), `proposed_diff` `5,800` (`diff`) |
-| `pr_automerge_gate` | `pr_title` `400`, `pr_summary` `2,000`, `changed_files` `2,000`, `diff_excerpt` `6,000` (`diff`), `ci_status` `600` |
-| `ci_failure_triage` | `changed_files` `1,800`, `diff_summary` `3,200` (`diff`), `failing_test_log_tail` `4,800` (`log_tail`), `recent_flake_history` `1,500` |
-| `dep_bump_risk` | `package_name` `300` (`keep`), `version_change` `300` (`keep`), `lockfile_diff_summary` `3,000` (`diff`), `changelog_excerpt` `3,200`, `install_script_changes` `2,400` (`diff`), `callsite_usage` `2,200` |
+| `swe_issue_readiness` | `issue_title` `400` (head/tail), `issue_body` `6,500` (head/tail), `repo_context` `3,500` (head/tail) |
+| `swe_model_router` | `task_description` `5,500` (head/tail), `candidate_files` `3,500` (head/tail), `repo_constraints` `2,000` (head/tail) |
+| `agent_loop_detector` | `original_goal` `1,800` (head/tail), `recent_steps` `5,500` (25/75 head/tail), `recent_errors` `3,500` (60/40 log tail) |
+| `test_integrity_gate` | `task_goal` `1,500` (head/tail), `source_diff` `4,200` (priority diff), `test_diff` `5,200` (priority diff) |
+| `agents_md_compliance` | `repo_rules` **keep** (reserve full `R1`–`R6` definitions first), `change_summary` `1,500` (head/tail), `proposed_diff` remaining budget up to `5,800` (priority diff) |
+| `pr_automerge_gate` | `pr_title` `400`, `pr_summary` `2,000`, `changed_files` `2,000`, `diff_excerpt` `6,000` (priority diff), `ci_status` `600` |
+| `ci_failure_triage` | `changed_files` `1,800`, `diff_summary` `3,200` (priority diff), `failing_test_log_tail` `4,800` (60/40 log tail), `recent_flake_history` `1,500` |
+| `dep_bump_risk` | `package_name` **keep** (`<= 300`), `version_change` **keep** (`<= 300`), `lockfile_diff_summary` `3,000` (priority diff), `changelog_excerpt` `3,200`, `install_script_changes` `2,400` (priority diff), `callsite_usage` `2,200` |
 
 ---
 
