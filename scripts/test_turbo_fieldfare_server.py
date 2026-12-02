@@ -1025,7 +1025,7 @@ class TestTurboFieldfareServer(unittest.TestCase):
             tfs.TurboFieldfareEngine(ss=self.ss, tokenizer=self.tok, worker=self.worker)
 
     def test_reused_tokens_accumulates_across_isolated_and_multi_sample_reads(self) -> None:
-        self.worker.reused_tokens = 128
+        self.worker.reused_tokens = 32
         code, parsed = self._req(
             "POST",
             "/v1/systemone",
@@ -1040,9 +1040,30 @@ class TestTurboFieldfareServer(unittest.TestCase):
             },
         )
         self.assertEqual(code, 200)
-        # 2 isolated questions * 2 samples = 4 worker-thread reads * 128 reused tokens = 512.
-        self.assertEqual(parsed["diagnostics"]["timing"]["reused_tokens"], 512)
+        timing = parsed["diagnostics"]["timing"]
+        # 2 isolated questions * 2 samples run on worker threads; reused_tokens tracks the
+        # max per-read prefix hit on the same single-read basis as prompt_tokens (never >100%).
+        self.assertEqual(timing["reused_tokens"], 32)
+        self.assertLessEqual(timing["reused_tokens"], timing["prompt_tokens"])
 
+        # Oversized reusedTokens from a probe is clamped to prompt_tokens (<= 100% hit rate).
+        self.worker.reused_tokens = 99999
+        code_clamp, parsed_clamp = self._req(
+            "POST",
+            "/v1/systemone",
+            {
+                "state": "ls -la",
+                "samples": 1,
+                "questions": {"safe": {"type": "noul", "instructions": "Safe?"}},
+            },
+        )
+        self.assertEqual(code_clamp, 200)
+        self.assertEqual(
+            parsed_clamp["diagnostics"]["timing"]["reused_tokens"],
+            parsed_clamp["diagnostics"]["timing"]["prompt_tokens"],
+        )
+
+        # Explicit JSON null for reusedTokens produces 0 cleanly without HTTP 500.
         self.worker.null_timings = True
         code_null, parsed_null = self._req(
             "POST",
