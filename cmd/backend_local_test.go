@@ -265,7 +265,7 @@ func TestTurboFieldfareLocalBackendAndProxyCompatibility(t *testing.T) {
 		t.Fatalf("proxyHTTPClient.Timeout = %v, want >= 60s for local SSD-streaming reads", proxyHTTPClient.Timeout)
 	}
 
-	// 2. Simulated local turbo-fieldfare HTTP server exposing /v1/models and /v1/systemone.
+	// 2. Simulated local turbo-fieldfare HTTP server exposing /v1/models and /v1/chat/completions.
 	mockTF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -400,5 +400,44 @@ func TestTurboFieldfareLocalBackendAndProxyCompatibility(t *testing.T) {
 	gpuStateMu.Unlock()
 	if !afterCloudRunWarm.Equal(initialCloudRunWarm) {
 		t.Errorf("local turbo-fieldfare proxy mutated Cloud Run lastWarmTimestamp: %v -> %v", initialCloudRunWarm, afterCloudRunWarm)
+	}
+}
+
+func TestLocalBackendStatusPreservesExplicitModel(t *testing.T) {
+	mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "list",
+				"data":   []map[string]string{{"id": "turbo-fieldfare/from-endpoint"}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockServer.Close()
+
+	backendConfigMu.Lock()
+	origDefB := serveDefaultBackend
+	origLocURL := serveLocalURL
+	serveDefaultBackend = "local"
+	serveLocalURL = mockServer.URL + "/v1"
+	backendConfigMu.Unlock()
+	origModel := viper.GetString("model")
+	viper.Set("model", "custom/pinned-model")
+	defer func() {
+		viper.Set("model", origModel)
+		backendConfigMu.Lock()
+		serveDefaultBackend = origDefB
+		serveLocalURL = origLocURL
+		backendConfigMu.Unlock()
+	}()
+
+	out := CheckHealthAndGPUStatusForBackend(context.Background(), "user@example.com", "local")
+	if !out.GPUAvailable || out.GPUState != "warm_and_ready" {
+		t.Fatalf("expected warm_and_ready local status, got %+v", out)
+	}
+	if out.Model != "custom/pinned-model" {
+		t.Errorf("expected explicit configured model %q to be preserved, got %q", "custom/pinned-model", out.Model)
 	}
 }

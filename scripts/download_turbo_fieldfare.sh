@@ -18,14 +18,15 @@
 
 set -euo pipefail
 
+SRC_DIR="${TURBO_FIELDFARE_SRC:-../turbo-fieldfare-dgem}"
 MODEL_DIR="${TURBO_FIELDFARE_MODEL_DIR:-model/diffgemma.gturbo}"
 REPACK_BIN="${TURBO_FIELDFARE_REPACK_BIN:-}"
 
 if [[ -z "$REPACK_BIN" ]]; then
   if command -v TurboFieldfareRepack >/dev/null 2>&1; then
     REPACK_BIN="$(command -v TurboFieldfareRepack)"
-  elif [[ -x "../turbo-fieldfare-dgem/.build/release/TurboFieldfareRepack" ]]; then
-    REPACK_BIN="../turbo-fieldfare-dgem/.build/release/TurboFieldfareRepack"
+  elif [[ -x "$SRC_DIR/.build/release/TurboFieldfareRepack" ]]; then
+    REPACK_BIN="$SRC_DIR/.build/release/TurboFieldfareRepack"
   fi
 fi
 
@@ -35,7 +36,8 @@ if [[ -d "$MODEL_DIR" && -f "$MODEL_DIR/manifest.json" ]]; then
     echo "==> Verifying SHA-256 manifest via $REPACK_BIN --verify-install..."
     "$REPACK_BIN" --verify-install "$MODEL_DIR"
   else
-    echo "    (Tip: build TurboFieldfareRepack to verify all pack SHA-256 digests.)"
+    echo "Warning: NOT VERIFIED: TurboFieldfareRepack not found; skipped SHA-256 manifest check." >&2
+    echo "         Build TurboFieldfareRepack or set TURBO_FIELDFARE_REPACK_BIN to verify all digests." >&2
   fi
   exit 0
 fi

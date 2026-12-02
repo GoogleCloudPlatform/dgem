@@ -15,12 +15,16 @@
 package client
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -149,8 +153,11 @@ func TestTurboFieldfareClientSurfaces400OnTextOnlyRefusal(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error": "turbo-fieldfare local engine is text-only and does not accept image/audio/video state parts",
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{
+				"message": "turbo-fieldfare local engine is text-only and does not accept image/audio/video state parts",
+				"type":    "invalid_request_error",
+			},
 		})
 	}))
 	defer srv.Close()
@@ -163,5 +170,67 @@ func TestTurboFieldfareClientSurfaces400OnTextOnlyRefusal(t *testing.T) {
 	var he *HTTPError
 	if !errors.As(err, &he) || he.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected *HTTPError with 400, got %T: %v", err, err)
+	}
+}
+
+func TestTurboFieldfarePythonAdapterContract(t *testing.T) {
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	if err := exec.Command(pyBin, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)").Run(); err != nil {
+		t.Skip("python3 >= 3.10 required for turbo_fieldfare_server.py")
+	}
+	scriptsDir, err := filepath.Abs(filepath.Join("..", "..", "scripts"))
+	if err != nil {
+		t.Fatalf("resolve scripts dir: %v", err)
+	}
+	harness := `
+import sys
+from http.server import ThreadingHTTPServer
+sys.path.insert(0, sys.argv[1])
+import turbo_fieldfare_server as tfs
+import test_turbo_fieldfare_server as ttfs
+ss = tfs.load_structured_server()
+eng = tfs.TurboFieldfareEngine(ss, ttfs._FakeTokenizer(), ttfs._MockWorker(ready=True), model_id="turbo-fieldfare/contract-test")
+srv = ThreadingHTTPServer(("127.0.0.1", 0), tfs.make_handler(eng))
+print(f"http://127.0.0.1:{srv.server_address[1]}/v1", flush=True)
+srv.serve_forever()
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, pyBin, "-c", harness, scriptsDir)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start python adapter harness: %v", err)
+	}
+	defer func() {
+		cancel()
+		_ = cmd.Wait()
+	}()
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read adapter URL: %v", err)
+	}
+	baseURL := strings.TrimSpace(line)
+
+	c := NewClient(baseURL, "", 10*time.Second)
+	schema := `{"instructions":"Triage.","samples":2,"questions":[{"id":"urgent","type":"boolean","instructions":"Urgent?"}]}`
+	resp, _, err := c.Decide(ctx, schema, "Double charged")
+	if err != nil {
+		t.Fatalf("client.Decide against real turbo_fieldfare_server.py failed: %v", err)
+	}
+	if resp.Answers["urgent"].Label != "yes" {
+		t.Errorf("urgent label = %q, want yes", resp.Answers["urgent"].Label)
+	}
+	if resp.Diagnostics.Timing.PrefillMs < 2800 {
+		t.Errorf("expected summed multi-sample prefill_ms >= 2800, got %v", resp.Diagnostics.Timing.PrefillMs)
+	}
+	if _, ok := resp.Diagnostics.Questions["urgent"].Logprobs["yes"]; !ok {
+		t.Errorf("missing lossless logprob for urgent.yes: %+v", resp.Diagnostics.Questions["urgent"].Logprobs)
 	}
 }

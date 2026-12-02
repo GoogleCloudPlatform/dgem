@@ -28,12 +28,13 @@ MAX_CONTEXT="${TURBO_FIELDFARE_MAX_CONTEXT:-4096}"
 SLOTS="${TURBO_FIELDFARE_SLOTS:-0}"
 
 # Auto-detect TurboFieldfareDiffusionProbe binary if not explicitly set.
+SRC_DIR="${TURBO_FIELDFARE_SRC:-../turbo-fieldfare-dgem}"
 PROBE_BIN="${TURBO_FIELDFARE_BIN:-}"
 if [[ -z "$PROBE_BIN" ]]; then
   if command -v TurboFieldfareDiffusionProbe >/dev/null 2>&1; then
     PROBE_BIN="$(command -v TurboFieldfareDiffusionProbe)"
-  elif [[ -x "../turbo-fieldfare-dgem/.build/release/TurboFieldfareDiffusionProbe" ]]; then
-    PROBE_BIN="../turbo-fieldfare-dgem/.build/release/TurboFieldfareDiffusionProbe"
+  elif [[ -x "$SRC_DIR/.build/release/TurboFieldfareDiffusionProbe" ]]; then
+    PROBE_BIN="$SRC_DIR/.build/release/TurboFieldfareDiffusionProbe"
   fi
 fi
 
@@ -48,8 +49,8 @@ MODEL_DIR="${TURBO_FIELDFARE_MODEL_DIR:-}"
 if [[ -z "$MODEL_DIR" ]]; then
   if [[ -d "model/diffgemma.gturbo" ]]; then
     MODEL_DIR="model/diffgemma.gturbo"
-  elif [[ -d "../turbo-fieldfare-dgem/scratch/diffgemma.gturbo" ]]; then
-    MODEL_DIR="../turbo-fieldfare-dgem/scratch/diffgemma.gturbo"
+  elif [[ -d "$SRC_DIR/scratch/diffgemma.gturbo" ]]; then
+    MODEL_DIR="$SRC_DIR/scratch/diffgemma.gturbo"
   fi
 fi
 
@@ -135,5 +136,7 @@ for i in {1..60}; do
 done
 
 echo ""
-echo "Warning: turbo-fieldfare started but did not report /ready within 60 seconds."
-echo "Check $LOG_FILE for details."
+echo "Error: turbo-fieldfare started (PID $SERVER_PID) but did not report /ready within 60 seconds." >&2
+echo "Check $LOG_FILE for details." >&2
+tail -n 20 "$LOG_FILE" >&2 || true
+exit 1

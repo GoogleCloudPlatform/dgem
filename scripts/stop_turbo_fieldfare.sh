@@ -18,27 +18,32 @@ set -euo pipefail
 PID_FILE="turbo-fieldfare.pid"
 
 if [[ -f "$PID_FILE" ]]; then
-  PID=$(cat "$PID_FILE")
-  if kill -0 "$PID" 2>/dev/null; then
-    echo "==> Stopping turbo-fieldfare server (PID $PID)..."
-    kill "$PID" || true
-    sleep 1
-    if kill -0 "$PID" 2>/dev/null; then
-      echo "==> Force stopping PID $PID..."
-      kill -9 "$PID" || true
+  PID="$(tr -d '[:space:]' < "$PID_FILE")"
+  if [[ "$PID" =~ ^[0-9]+$ ]] && kill -0 "$PID" 2>/dev/null; then
+    CMDLINE="$(ps -o command= -p "$PID" 2>/dev/null || true)"
+    if [[ "$CMDLINE" == *"turbo_fieldfare_server.py"* ]]; then
+      echo "==> Stopping turbo-fieldfare server (PID $PID)..."
+      kill "$PID" || true
+      sleep 1
+      if kill -0 "$PID" 2>/dev/null; then
+        echo "==> Force stopping PID $PID..."
+        kill -9 "$PID" || true
+      fi
+    else
+      echo "Warning: PID $PID in $PID_FILE does not look like turbo_fieldfare_server.py ($CMDLINE); skipping signal." >&2
     fi
   fi
   rm -f "$PID_FILE"
 fi
 
-if pgrep -f "scripts/turbo_fieldfare_server.py" >/dev/null 2>&1; then
+if pgrep -f "python[0-9.]*[[:space:]].*scripts/turbo_fieldfare_server\.py([[:space:]]|$)" >/dev/null 2>&1; then
   echo "==> Killing remaining turbo_fieldfare_server.py instances..."
-  pkill -f "scripts/turbo_fieldfare_server.py" || true
+  pkill -f "python[0-9.]*[[:space:]].*scripts/turbo_fieldfare_server\.py([[:space:]]|$)" || true
 fi
 
-if pgrep -f "TurboFieldfareDiffusionProbe" >/dev/null 2>&1; then
-  echo "==> Killing remaining TurboFieldfareDiffusionProbe instances..."
-  pkill -f "TurboFieldfareDiffusionProbe" || true
+if pgrep -f "/TurboFieldfareDiffusionProbe([[:space:]]|$)" >/dev/null 2>&1; then
+  echo "==> Killing remaining TurboFieldfareDiffusionProbe processes..."
+  pkill -f "/TurboFieldfareDiffusionProbe([[:space:]]|$)" || true
 fi
 
 echo "==> turbo-fieldfare server stopped."

@@ -1041,9 +1041,12 @@ func CheckHealthAndGPUStatusForBackend(ctx context.Context, userEmail, backendOv
 				targetLocalURL = "http://127.0.0.1:8080/v1"
 			}
 		}
-		modelName := viper.GetString("model")
+		const defaultLocalModel = "diffgemma-26b-a4b-it-q4"
+		modelName := strings.TrimSpace(viper.GetString("model"))
+		modelFlag := RootCmd.PersistentFlags().Lookup("model")
+		modelExplicit := (modelFlag != nil && modelFlag.Changed) || (modelName != "" && modelName != defaultLocalModel)
 		if modelName == "" {
-			modelName = "diffgemma-26b-a4b-it-q4"
+			modelName = defaultLocalModel
 		}
 		healthURL := strings.TrimSuffix(targetLocalURL, "/")
 		if !strings.HasSuffix(healthURL, "/v1") {
@@ -1055,13 +1058,15 @@ func CheckHealthAndGPUStatusForBackend(ctx context.Context, userEmail, backendOv
 		if resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Get(healthURL); err == nil {
 			if resp.StatusCode == http.StatusOK {
 				isReady = true
-				var ml struct {
-					Data []struct {
-						ID string `json:"id"`
-					} `json:"data"`
-				}
-				if decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ml); decErr == nil && len(ml.Data) > 0 && strings.TrimSpace(ml.Data[0].ID) != "" {
-					modelName = strings.TrimSpace(ml.Data[0].ID)
+				if !modelExplicit {
+					var ml struct {
+						Data []struct {
+							ID string `json:"id"`
+						} `json:"data"`
+					}
+					if decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ml); decErr == nil && len(ml.Data) > 0 && strings.TrimSpace(ml.Data[0].ID) != "" {
+						modelName = strings.TrimSpace(ml.Data[0].ID)
+					}
 				}
 				detail = fmt.Sprintf("Local Apple Silicon Metal engine (%s) is Warm & Ready at %s.", modelName, targetLocalURL)
 			}
