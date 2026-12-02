@@ -11,7 +11,7 @@
       {
         "id": "missing_info_kind",
         "type": "choice",
-        "instructions": "What is the primary category of missing information blocking implementation (select none when ready_to_work is yes)?",
+        "instructions": "What is the primary category of missing information blocking implementation (select none when ready_to_work is yes; select repro_steps when a bug has no error/crash or already supplies runtime details and only lacks triggering steps/inputs)?",
         "options": [
           {
             "name": "none",
@@ -19,7 +19,7 @@
           },
           {
             "name": "repro_steps",
-            "description": "Bug report lacks concrete steps, inputs, or a minimal test case to reproduce the failure."
+            "description": "Bug report identifies the symptom or component, but lacks concrete reproduction steps, triggering inputs, or a minimal test case."
           },
           {
             "name": "acceptance_criteria",
@@ -31,7 +31,7 @@
           },
           {
             "name": "env_or_logs",
-            "description": "Missing stack trace, error message, runtime version, OS/hardware, or configuration needed to diagnose."
+            "description": "Failure produces an error/crash or depends on environment state, but the report omits the relevant stack trace, error message, exit code, runtime/OS version, or configuration."
           },
           {
             "name": "product_decision",
