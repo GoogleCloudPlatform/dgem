@@ -76,7 +76,7 @@ fi
 
 if [[ "$SLOTS" == "32" || "$SLOTS" == "64" ]]; then
   echo "Warning: TURBO_FIELDFARE_SLOTS=$SLOTS falls in the cache-thrashing band."
-  echo "         Prefer 16 (8/16 GB Macs, ~2.1 GiB) or 128 (24/32 GB Macs, ~9.6 GiB)."
+  echo "         Prefer 16 (8/16 GB Macs, ~2.5 GiB combined / ~2.0 GiB probe) or 128 (24/32 GB Macs, ~11.5 GiB combined / ~11.0 GiB probe)."
 fi
 
 # Check port conflicts before launching.

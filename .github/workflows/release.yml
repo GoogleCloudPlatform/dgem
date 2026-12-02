@@ -80,10 +80,10 @@ jobs:
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
               go build -trimpath -ldflags="${LDFLAGS}" -o "${STAGE_DIR}/dgem" .
 
-            cp LICENSE README.md "${STAGE_DIR}/"
+            cp LICENSE NOTICE README.md "${STAGE_DIR}/"
             cp -R templates "${STAGE_DIR}/templates"
 
-            tar -C "${STAGE_DIR}" -czf "dist/release/${ARCHIVE}" dgem LICENSE README.md templates
+            tar -C "${STAGE_DIR}" -czf "dist/release/${ARCHIVE}" dgem LICENSE NOTICE README.md templates
           done
 
           VERSION_OUT="$("dist/stage/linux_amd64/dgem" --version)"

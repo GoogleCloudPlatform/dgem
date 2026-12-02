@@ -15,29 +15,33 @@ Pick the option that matches your hardware.
 
 ### Option A: Mac with Apple Silicon (Metal), no Docker or cloud
 
-Pick the local engine that matches your Mac's unified memory:
+Pick the local engine that matches your Mac's unified memory and macOS version:
 
-- **32 GB+ Macs (default — `LOCAL_ENGINE=diffgemma`):** resident 4-bit `.dgq` pack (`~18.8 GiB` weights / `~20–21 GiB` working set).
-- **8 GB, 16 GB, or 32 GB Macs (`LOCAL_ENGINE=turbo-fieldfare`):** SSD-streaming Metal 4 engine built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare) (Apache-2.0). Uses **`~2.5 GiB` RAM** combined (`~2.0 GiB` Swift probe + `~0.5 GiB` HTTP adapter) at `slots=16` (unlocking 8 GB and 16 GB Macs) or **`~11.5 GiB` RAM** combined at `slots=128` on 24–32 GB Macs (`~8–10 GiB` less RAM than `diffgemma`).
+- **32 GB+ Macs (self-installing default — `LOCAL_ENGINE=diffgemma`):** resident 4-bit `.dgq` pack (`~18.8 GiB` weights / `~20–21.3 GiB` working set). Supports structured decisions, `dgem ask` plain chat, `:think`, and `32,768`-token default context on macOS 15+.
+- **8 GB, 16 GB, or 32 GB Macs (experimental SSD-streaming Metal 4 — `LOCAL_ENGINE=turbo-fieldfare`):** built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare) (Apache-2.0) via the DiffusionGemma probe fork ([`ghchinoy/turbo-fieldfare`](https://github.com/ghchinoy/turbo-fieldfare), branch `feat/diffusiongemma-probe`). Uses **`~2.5 GiB` RAM** combined (`~2.0 GiB` Swift probe + `~0.5 GiB` HTTP adapter) at `slots=16` (projected for 8/16 GB Macs from 32 GB M5 measurements) or **`~11.5 GiB` RAM** combined at `slots=128` on 24–32 GB Macs. Requires macOS 26+, building the Swift fork locally, and preparing a `.gturbo` pack; **structured-decisions-only and text-only** (rejects `dgem ask` plain chat, `think > 0`, `steps > 1`, and images; defaults to `4,096` context and `seed_token="fixed"`).
 
 ```bash
-# Default (32 GB+ Mac, diffgemma)
+# Default (32 GB+ Mac, diffgemma — self-installing)
 make setup       # check prerequisites and install diffgemma
 make download    # 4-bit model pack, ~18.8 GiB
 make local-up    # local engine on :8080 + dgem gateway and Decision Studio on :8090
 make local-status
 
-# Or 8 / 16 / 32 GB Mac (SSD-streaming Metal 4 via turbo-fieldfare; requires macOS 26+ / Swift 6.2+)
+# Experimental 8 / 16 / 32 GB Mac (turbo-fieldfare; requires macOS 26+, local fork checkout & .gturbo pack)
+export TURBO_FIELDFARE_SRC=/path/to/turbo-fieldfare
+export TURBO_FIELDFARE_MODEL_DIR=/path/to/diffgemma.gturbo
+export TURBO_FIELDFARE_PYTHON=/path/to/venv/bin/python
 LOCAL_ENGINE=turbo-fieldfare make setup
-LOCAL_ENGINE=turbo-fieldfare make download
-LOCAL_ENGINE=turbo-fieldfare make local-up   # auto-selects slots=16 (<=16 GB) or 128 (>=24 GB)
+LOCAL_ENGINE=turbo-fieldfare make download     # verifies .gturbo SHA-256 when TurboFieldfareRepack is built
+LOCAL_ENGINE=turbo-fieldfare make local-up     # turbo_fieldfare_server.py auto-selects slots=16 (<22 GiB) or 128 (>=22 GiB)
 LOCAL_ENGINE=turbo-fieldfare make local-status
 ```
 
-Both engines expose the same `http://127.0.0.1:8080/v1` decision contract, so `dgem decide`, `dgem serve`,
-Decision Studio, and `dgem mcp --local` work identically. Memory budgeting, `.gturbo` shard-by-shard repack steps,
-and troubleshooting are in the [Apple Silicon engine reference](../reference/metal-engine.md). Stop everything with
-`make local-down` (or `LOCAL_ENGINE=turbo-fieldfare make local-down`).
+For structured text decisions, both engines serve `http://127.0.0.1:8080/v1` so `dgem decide`, `dgem serve`,
+Decision Studio, and `dgem mcp --local` work over the same local backend. Memory budgeting, `.gturbo` shard-by-shard
+repack steps, capability differences, and troubleshooting are in the
+[Apple Silicon engine reference](../reference/metal-engine.md). Stop everything with `make local-down` (or
+`LOCAL_ENGINE=turbo-fieldfare make local-down`).
 
 ### Option B: Linux or Windows workstation with an NVIDIA GPU (Docker)
 

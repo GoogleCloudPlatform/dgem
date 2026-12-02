@@ -78,13 +78,13 @@ evaluated:
 
 ## Local Apple Silicon tiers (development & offline evaluation)
 
-For local offline policy development on macOS (without Docker or cloud GPUs), `dgem` supports two Apple Silicon Metal engines selectable via `LOCAL_ENGINE`. Apple Silicon Metal latency is for local development only and does not transfer to cloud NVIDIA serving.
+For local offline policy development on macOS (without Docker or cloud GPUs), `dgem` supports two Apple Silicon Metal engines selectable via `LOCAL_ENGINE`. Measurements below were collected on **Apple M5 (32 GB unified memory, macOS 26.7.3)** with `samples=1`; the 8–16 GB Mac row is **projected** from the 32 GB M5 `slots=16` footprint (where the OS page cache can hold the `13.31 GiB` pack). Apple Silicon Metal latency is for local development only and does not transfer to cloud NVIDIA serving.
 
-| Local tier | Engine (`LOCAL_ENGINE`) | Weight pack (disk) | Combined `phys_footprint` | ~265-tok warm p50 (M5) | Minimum Mac RAM | Notes |
+| Local tier | Engine (`LOCAL_ENGINE`) | Weight pack (disk) | Combined `phys_footprint` | ~265-tok warm p50 (M5 32 GB) | Minimum Mac RAM | Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **8–16 GB Mac** | `turbo-fieldfare` (`slots=16`) | `.gturbo` (`13.31 GiB`) | **`~2.46 GiB`** (`1.96` probe + `0.50` adapter; `0` swaps) | `~3.07 s` (`4.22 s` cold) | **8 GB** | SSD-streaming Metal 4 (built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0); text-only. |
-| **24–32 GB Mac (low RAM)** | `turbo-fieldfare` (`slots=128`) | `.gturbo` (`13.31 GiB`) | **`~11.46 GiB`** (`11.00` probe + `0.46` adapter) | **`~2.20 s`** (`2.43 s` diverse) | **16–24 GB** | `~8–10 GiB` less RAM than `diffgemma`; avoid `slots=32`/`64` (cache thrashing). |
-| **32 GB+ Mac (default)** | `diffgemma` (`--ctx 32768`) | `.dgq` (`18.84 GiB`) | `~20–21.3 GiB` | `~2.27 s` | **32 GB** | Resident Rust + Metal engine (`mmastrac/diffgemma`); supports prefix KV reuse across repeated schema calls. |
+| **8–16 GB Mac** *(projected)* | `turbo-fieldfare` (`slots=16`) | `.gturbo` (`13.31 GiB`) | **`~2.46 GiB`** (`1.96` probe + `0.50` adapter; `0` swaps) | `~3.07 s` (`4.22 s` cold) | **8 GB** *(projected)* | Experimental SSD-streaming Metal 4 ([`ghchinoy/turbo-fieldfare`](https://github.com/ghchinoy/turbo-fieldfare), built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0); structured text decisions only. |
+| **24–32 GB Mac (low RAM)** | `turbo-fieldfare` (`slots=128`) | `.gturbo` (`13.31 GiB`) | **`~11.46 GiB`** (`11.00` probe + `0.46` adapter) | **`~2.20 s`** (`2.43 s` diverse) | **24 GB** (`>= 22 GiB` auto-select) | `~8–10 GiB` less RAM than `diffgemma`; avoid `slots=32`/`64` (cache thrashing). |
+| **32 GB+ Mac (default)** | `diffgemma` (`--ctx 32768`) | `.dgq` (`18.84 GiB`) | `~20–21.3 GiB` | `~2.27 s` | **32 GB** | Resident Rust + Metal engine (`mmastrac/diffgemma`); supports plain `dgem ask`, `:think`, `32k` context, and prefix KV reuse. |
 
 Setup, `.gturbo` shard-by-shard repack steps, and macOS prerequisites: [Step 1: Run on Your Laptop](/dgem/deploy/laptop/) and [Apple Silicon Engine Reference](/dgem/reference/metal-engine/).
 
