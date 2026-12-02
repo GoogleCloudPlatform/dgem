@@ -726,6 +726,7 @@ class TurboFieldfareEngine:
                 self._timing_acc["prefill_ms"] += float(readout.get("prefillMs") or 0.0)
                 self._timing_acc["denoise_ms"] += float(readout.get("denoiseMs") or 0.0)
                 self._timing_acc["head_ms"] += float(readout.get("headMs") or 0.0)
+                self._timing_acc["reused_tokens"] += int(readout.get("reusedTokens") or 0)
         return out, {"prompt_tokens": len(prompt_tokens)}
 
     def _one_read(
@@ -787,7 +788,12 @@ class TurboFieldfareEngine:
         try:
             # Serialize around structured_server module globals and single probe process.
             with self._decide_lock:
-                timing_accumulator = {"prefill_ms": 0.0, "denoise_ms": 0.0, "head_ms": 0.0}
+                timing_accumulator = {
+                    "prefill_ms": 0.0,
+                    "denoise_ms": 0.0,
+                    "head_ms": 0.0,
+                    "reused_tokens": 0.0,
+                }
                 with self._timing_lock:
                     self._timing_acc = timing_accumulator
                 try:
@@ -805,7 +811,7 @@ class TurboFieldfareEngine:
         timing["prefill_ms"] = round(timing_accumulator["prefill_ms"], 3)
         timing["denoise_ms"] = round(timing_accumulator["denoise_ms"], 3)
         timing["head_ms"] = round(timing_accumulator["head_ms"], 3)
-        timing["reused_tokens"] = 0
+        timing["reused_tokens"] = int(timing_accumulator["reused_tokens"])
         if diag.get("prompt_tokens") is not None:
             timing["prompt_tokens"] = diag["prompt_tokens"]
         return body, rows
