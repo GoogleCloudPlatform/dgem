@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -34,6 +36,9 @@ class TestDetectLocalEngine(unittest.TestCase):
             "DGEM_ARCH_OVERRIDE",
             "DGEM_MACOS_VERSION_OVERRIDE",
             "DGEM_TURBO_READY_OVERRIDE",
+            "TURBO_FIELDFARE_SRC",
+            "TURBO_FIELDFARE_BIN",
+            "TURBO_FIELDFARE_MODEL_DIR",
         ):
             env.pop(key, None)
         env.update(env_overrides)
@@ -118,6 +123,59 @@ class TestDetectLocalEngine(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("unsupported LOCAL_ENGINE", proc.stderr)
+
+    def test_auto_real_path_detection_without_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "tf-src"
+            bin_dir = src_dir / ".build" / "release"
+            model_dir = src_dir / "scratch" / "diffgemma.gturbo"
+            bin_dir.mkdir(parents=True)
+            model_dir.mkdir(parents=True)
+
+            base_env = {
+                "LOCAL_ENGINE": "auto",
+                "DGEM_OS_OVERRIDE": "Darwin",
+                "DGEM_ARCH_OVERRIDE": "arm64",
+                "DGEM_MACOS_VERSION_OVERRIDE": "26.7.3",
+                "TURBO_FIELDFARE_SRC": str(src_dir),
+                "PATH": "/usr/bin:/bin",
+            }
+            # Neither probe binary nor manifest.json present -> diffgemma
+            p_none = subprocess.run(
+                ["bash", str(SCRIPT)],
+                cwd=tmp,
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_none.returncode, 0, p_none.stderr)
+            self.assertEqual(p_none.stdout.strip(), "diffgemma")
+
+            # Probe binary present, manifest.json still missing -> diffgemma
+            probe = bin_dir / "TurboFieldfareDiffusionProbe"
+            probe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            probe.chmod(probe.stat().st_mode | stat.S_IXUSR)
+            p_bin_only = subprocess.run(
+                ["bash", str(SCRIPT)],
+                cwd=tmp,
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_bin_only.returncode, 0, p_bin_only.stderr)
+            self.assertEqual(p_bin_only.stdout.strip(), "diffgemma")
+
+            # Both probe binary and manifest.json present -> turbo-fieldfare
+            (model_dir / "manifest.json").write_text("{}", encoding="utf-8")
+            p_both = subprocess.run(
+                ["bash", str(SCRIPT)],
+                cwd=tmp,
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_both.returncode, 0, p_both.stderr)
+            self.assertEqual(p_both.stdout.strip(), "turbo-fieldfare")
 
 
 if __name__ == "__main__":
