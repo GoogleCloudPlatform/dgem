@@ -105,12 +105,14 @@ class _MockWorker:
         max_context: int = 4096,
         null_timings: bool = False,
         probe_error: str | None = None,
+        reused_tokens: int = 0,
     ) -> None:
         self.ready = ready
         self.delay_s = delay_s
         self.max_context = max_context
         self.null_timings = null_timings
         self.probe_error = probe_error
+        self.reused_tokens = reused_tokens
         self.calls: list[dict[str, Any]] = []
         self._calls_lock = threading.Lock()
 
@@ -166,6 +168,7 @@ class _MockWorker:
             "denoiseMs": None if self.null_timings else 369.2,
             "headMs": None if self.null_timings else 10.3,
             "promptTokens": len(prompt_tokens),
+            "reusedTokens": None if self.null_timings else self.reused_tokens,
             "canvasTokens": len(canvas_tokens),
             "slots": slots,
         }
@@ -1020,6 +1023,59 @@ class TestTurboFieldfareServer(unittest.TestCase):
         os.environ["DEFAULT_SEED_TOKEN"] = "bogus"
         with self.assertRaises(ValueError):
             tfs.TurboFieldfareEngine(ss=self.ss, tokenizer=self.tok, worker=self.worker)
+
+    def test_reused_tokens_accumulates_across_isolated_and_multi_sample_reads(self) -> None:
+        self.worker.reused_tokens = 32
+        code, parsed = self._req(
+            "POST",
+            "/v1/systemone",
+            {
+                "state": "ls -la",
+                "isolate": "all",
+                "samples": 2,
+                "questions": {
+                    "safe": {"type": "noul", "instructions": "Safe?"},
+                    "clean": {"type": "noul", "instructions": "Clean?"},
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        timing = parsed["diagnostics"]["timing"]
+        # 2 isolated questions * 2 samples run on worker threads; reused_tokens tracks the
+        # max per-read prefix hit on the same single-read basis as prompt_tokens (never >100%).
+        self.assertEqual(timing["reused_tokens"], 32)
+        self.assertLessEqual(timing["reused_tokens"], timing["prompt_tokens"])
+
+        # Oversized reusedTokens from a probe is clamped to prompt_tokens (<= 100% hit rate).
+        self.worker.reused_tokens = 99999
+        code_clamp, parsed_clamp = self._req(
+            "POST",
+            "/v1/systemone",
+            {
+                "state": "ls -la",
+                "samples": 1,
+                "questions": {"safe": {"type": "noul", "instructions": "Safe?"}},
+            },
+        )
+        self.assertEqual(code_clamp, 200)
+        self.assertEqual(
+            parsed_clamp["diagnostics"]["timing"]["reused_tokens"],
+            parsed_clamp["diagnostics"]["timing"]["prompt_tokens"],
+        )
+
+        # Explicit JSON null for reusedTokens produces 0 cleanly without HTTP 500.
+        self.worker.null_timings = True
+        code_null, parsed_null = self._req(
+            "POST",
+            "/v1/systemone",
+            {
+                "state": "ls -la",
+                "samples": 1,
+                "questions": {"safe": {"type": "noul", "instructions": "Safe?"}},
+            },
+        )
+        self.assertEqual(code_null, 200)
+        self.assertEqual(parsed_null["diagnostics"]["timing"]["reused_tokens"], 0)
 
 
 if __name__ == "__main__":

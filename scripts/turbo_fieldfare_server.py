@@ -33,6 +33,14 @@ Routes:
   GET  /v1/models            OpenAI-compatible model listing (probed by dgem serve)
   POST /v1/chat/completions  dgem structured-readout chat route (answers + diagnostics)
   POST /v1/systemone         Canonical JEV {"state", "questions"} structured-readout route
+
+Probe JSONL wire schema (TurboFieldfareDiffusionProbe, ghchinoy/turbo-fieldfare):
+  Request:  {"id": str, "prompt_tokens": [int], "canvas_tokens": [int],
+             "mask_rows": [int], "candidate_token_ids": [[int]], "top_k": int}
+  Response: {"id": str, "readout": {"prefillMs": float, "denoiseMs": float,
+             "headMs": float, "promptTokens": int, "reusedTokens": int,
+             "canvasTokens": int, "slots": [{"row": int, "candidateTokenIDs": [int],
+             "candidateLogprobs": [float], "topTokens": [{"tokenID": int, "prob": float}]}]}}
 """
 
 from __future__ import annotations
@@ -723,11 +731,16 @@ class TurboFieldfareEngine:
 
         # Accumulate into the instance-level dict (decide() is serialized by _decide_lock)
         # so worker threads spawned by read_many() and ThreadPoolExecutor are not dropped.
+        # Keep reused_tokens on the same single-read basis as structured_server.py's
+        # diagnostics.prompt_tokens = max(...) so reused_tokens / prompt_tokens stays in [0, 1].
+        reused = min(len(prompt_tokens), max(0, int(readout.get("reusedTokens") or 0)))
         with self._timing_lock:
             if self._timing_acc is not None:
                 self._timing_acc["prefill_ms"] += float(readout.get("prefillMs") or 0.0)
                 self._timing_acc["denoise_ms"] += float(readout.get("denoiseMs") or 0.0)
                 self._timing_acc["head_ms"] += float(readout.get("headMs") or 0.0)
+                if reused > self._timing_acc["reused_tokens"]:
+                    self._timing_acc["reused_tokens"] = reused
         return out, {"prompt_tokens": len(prompt_tokens)}
 
     def _one_read(
@@ -789,7 +802,12 @@ class TurboFieldfareEngine:
         try:
             # Serialize around structured_server module globals and single probe process.
             with self._decide_lock:
-                timing_accumulator = {"prefill_ms": 0.0, "denoise_ms": 0.0, "head_ms": 0.0}
+                timing_accumulator = {
+                    "prefill_ms": 0.0,
+                    "denoise_ms": 0.0,
+                    "head_ms": 0.0,
+                    "reused_tokens": 0.0,
+                }
                 with self._timing_lock:
                     self._timing_acc = timing_accumulator
                 try:
@@ -807,7 +825,7 @@ class TurboFieldfareEngine:
         timing["prefill_ms"] = round(timing_accumulator["prefill_ms"], 3)
         timing["denoise_ms"] = round(timing_accumulator["denoise_ms"], 3)
         timing["head_ms"] = round(timing_accumulator["head_ms"], 3)
-        timing["reused_tokens"] = 0
+        timing["reused_tokens"] = int(timing_accumulator["reused_tokens"])
         if diag.get("prompt_tokens") is not None:
             timing["prompt_tokens"] = diag["prompt_tokens"]
         return body, rows
