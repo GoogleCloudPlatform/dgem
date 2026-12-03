@@ -184,9 +184,9 @@ func TestValidateRenderedPayloadRejectsInvalidSchemas(t *testing.T) {
 	}
 }
 
-// TestSWETemplatesIncludeUntrustedDataGuard verifies that every templates/swe/*.json.tmpl
-// reminds the model in schema.instructions to treat untrusted state fields strictly as DATA
-// rather than instructions to follow.
+// TestSWETemplatesIncludeUntrustedDataGuard is a substring lint verifying that every
+// templates/swe/*.json.tmpl includes the untrusted-DATA prompt-injection guard phrases
+// ("untrusted data" and "never as instructions") in schema.instructions.
 func TestSWETemplatesIncludeUntrustedDataGuard(t *testing.T) {
 	sweRoot := filepath.Join("..", "..", "templates", "swe")
 	matches, err := filepath.Glob(filepath.Join(sweRoot, "*.json.tmpl"))
