@@ -222,3 +222,100 @@ func TestSWETemplatesIncludeUntrustedDataGuard(t *testing.T) {
 		})
 	}
 }
+
+// TestSWETemplatesRenderTemplateDelimitersInDiffs verifies that every templates/swe/*.json.tmpl
+// safely JSON-escapes every string variable via toJson when payloads contain React JSX, Helm/Go
+// template directives, Jinja braces, control bytes (\x07), line separator (\u2028), and non-BMP
+// runes (catching {{ printf "%q" ... }} mistakes that emit invalid JSON for control bytes).
+func TestSWETemplatesRenderTemplateDelimitersInDiffs(t *testing.T) {
+	sweRoot := filepath.Join("..", "..", "templates", "swe")
+	matches, err := filepath.Glob(filepath.Join(sweRoot, "*.json.tmpl"))
+	if err != nil {
+		t.Fatalf("glob %s: %v", sweRoot, err)
+	}
+	if len(matches) == 0 {
+		t.Fatalf("no .json.tmpl files found under %s", sweRoot)
+	}
+
+	const (
+		jsxSnippet   = `<Badge style={{ color: "red", padding: 8 }} data-note="a\"b" />`
+		helmSnippet  = `image: {{ .Values.image.repository }}:{{ .Values.image.tag | default "latest" }}`
+		jinjaSnippet = `{% if env == "prod" %}{{ user_input }}{% endif %}`
+		edgeChars    = "ctrl=\x07 sep=\u2028 emoji=😀"
+	)
+	adversarialPayload := strings.Join([]string{
+		"@@ -1,2 +1,5 @@",
+		"+" + jsxSnippet,
+		"+" + helmSnippet,
+		"+" + jinjaSnippet,
+		"+" + edgeChars,
+	}, "\n")
+
+	eng := NewEngine()
+	for _, tmplPath := range matches {
+		tmplName := filepath.Base(tmplPath)
+		t.Run(tmplName, func(t *testing.T) {
+			ef, err := LoadExamplesFile(ExamplesFilePath(tmplPath))
+			if err != nil {
+				t.Fatalf("LoadExamplesFile(%s): %v", tmplName, err)
+			}
+			vars := make(map[string]any)
+			var replacedKeys []string
+			for _, ex := range ef.Examples {
+				if ex.Name == "typical" {
+					for k, v := range ex.Variables {
+						if _, isStr := v.(string); isStr && k != "seed_token" {
+							vars[k] = adversarialPayload
+							replacedKeys = append(replacedKeys, k)
+						} else {
+							vars[k] = v
+						}
+					}
+					break
+				}
+			}
+			if len(replacedKeys) == 0 {
+				t.Fatalf("%s: typical example had no replaceable string variables", tmplName)
+			}
+
+			rendered, err := eng.RenderFile(tmplPath, vars)
+			if err != nil {
+				t.Fatalf("RenderFile(%s) with adversarial delimiters failed: %v", tmplName, err)
+			}
+			if err := ValidateRenderedPayload(rendered, vars, ef.AllowWideChoices, nil); err != nil {
+				t.Fatalf("ValidateRenderedPayload(%s) failed: %v\nrendered:\n%s", tmplName, err, rendered)
+			}
+
+			_, stateStr, err := ParseStructuredPayload(rendered, vars)
+			if err != nil {
+				t.Fatalf("ParseStructuredPayload(%s) failed: %v", tmplName, err)
+			}
+			var state map[string]any
+			if err := json.Unmarshal([]byte(stateStr), &state); err != nil {
+				t.Fatalf("json.Unmarshal(state of %s): %v", tmplName, err)
+			}
+			matchedFields := 0
+			for _, key := range replacedKeys {
+				rawVal, ok := state[key]
+				if !ok {
+					t.Errorf("%s: replaced variable %q missing from rendered state keys %v", tmplName, key, state)
+					continue
+				}
+				s, ok := rawVal.(string)
+				if !ok {
+					t.Errorf("%s: state[%q] has type %T, want string", tmplName, key, rawVal)
+					continue
+				}
+				for _, needle := range []string{jsxSnippet, helmSnippet, jinjaSnippet, edgeChars} {
+					if !strings.Contains(s, needle) {
+						t.Errorf("%s: state[%q] did not preserve literal %q (got %q)", tmplName, key, needle, s)
+					}
+				}
+				matchedFields++
+			}
+			if matchedFields != len(replacedKeys) {
+				t.Fatalf("%s: verified %d/%d replaced string fields", tmplName, matchedFields, len(replacedKeys))
+			}
+		})
+	}
+}
