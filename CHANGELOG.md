@@ -6,6 +6,12 @@ image for a release in your own project with `make cloudrun-build`.
 
 ## Unreleased
 
+- **Safe `LOCAL_ENGINE=auto` default for Apple Silicon local stack (`Makefile`, `scripts/detect_local_engine.sh`).**
+  Resolves `LOCAL_ENGINE=auto` to `turbo-fieldfare` on macOS 26+ Apple Silicon when `TurboFieldfareDiffusionProbe`
+  and a `.gturbo` pack are already installed locally, while falling back automatically to `diffgemma` on macOS 15,
+  non-Darwin hosts, or fresh installs without `.gturbo` weights (preserving explicit `LOCAL_ENGINE=diffgemma|turbo-fieldfare`
+  overrides and rejecting unknown values with exit code `2`).
+
 ## v0.4.4 (2026-11-21)
 
 Serving-image (`deploy/cloudrun/`), gateway, `/v1/systemone` adapter, observability, Terraform, and documentation release.
