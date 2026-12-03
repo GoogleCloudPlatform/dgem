@@ -1,6 +1,6 @@
 # DiffusionGemma on Apple Silicon: Setup, Architecture, and Operational Guide
 
-This guide covers setting up, running, and querying **[DiffusionGemma](https://gemma.ai/models/diffusiongemma/) 26B-A4B** locally on Apple Silicon (tested on Apple M5 with 32 GB unified memory) using **`diffgemma`** (a native Rust + Metal inference engine) and **`dgem`** (a Go-based CLI assistant for structured decisions and generative queries).
+This guide covers setting up, running, and querying **[DiffusionGemma](https://gemma.ai/models/diffusiongemma/) 26B-A4B** locally on Apple Silicon (measured on an **Apple M5 with 32 GB unified memory, macOS 26.7.3**; 8 GB / 16 GB figures are projected from the 32 GB M5 `slots=16` footprint) using **`diffgemma`** (default Rust + Metal engine for 32 GB+ Macs), **`turbo-fieldfare`** (experimental Swift + Metal 4 SSD-streaming engine built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0, via [`ghchinoy/turbo-fieldfare`](https://github.com/ghchinoy/turbo-fieldfare)), and **`dgem`** (the Go CLI, gateway, and MCP server).
 
 ---
 
@@ -11,7 +11,7 @@ This guide covers setting up, running, and querying **[DiffusionGemma](https://g
 Unlike traditional autoregressive language models that generate text token-by-token from left to right, [DiffusionGemma](https://gemma.ai/models/diffusiongemma/) utilizes **discrete block diffusion**:
 * **Canvas-based generation**: It operates on a 256-token canvas with bidirectional cross-attention.
 * **Parallel denoising**: It iteratively denoises blocks of tokens in parallel, generating 15–20 tokens per forward pass.
-* **Fast structured decisions ("System-1" Judgment)**: By seeding a canvas with a predefined JSON template and leaving answer slots as noise, the model can evaluate classification, categorization, and scale choices in **a single forward pass (~880 ms)** without generating conversational filler.
+* **Fast structured decisions ("System-1" Judgment)**: By seeding a canvas with a predefined JSON template and leaving answer slots as noise, the model evaluates classification, categorization, and scale choices in **a single forward pass** (~880 ms on a warm prefix-cached short prompt in `diffgemma`, or ~2.2–3.1 s on a cold ~265-token prompt on Apple M5) without generating conversational filler.
 
 ### Moving Beyond "Noul": The Boolean Decision
 
@@ -22,13 +22,19 @@ In early structured-decision schemas, binary decisions were labeled with the neo
 
 ---
 
-## 2. Hardware & Memory Tuning for 32 GB Macs
+## 2. Hardware & Memory Tiers (8 GB, 16 GB, and 32 GB Macs)
 
-[DiffusionGemma](https://gemma.ai/models/diffusiongemma/)'s full-precision BF16 checkpoint is ~50 GB, which cannot fit into 32 GB of RAM. However, the 4-bit quantized pack (`mmastrac/diffgemma-26b-a4b-it-q4`) compresses the MoE experts into 4-bit affine blocks while keeping precision-sensitive attention, norms, and embeddings in 16-bit, resulting in an **18.84 GiB** resident footprint.
+[DiffusionGemma](https://gemma.ai/models/diffusiongemma/)'s full-precision BF16 checkpoint is ~50 GB. On Apple Silicon, choose between two local Metal engines via `LOCAL_ENGINE` (measurements below taken on **Apple M5, 32 GB unified memory, macOS 26.7.3**, single-sample `samples=1` structured reads; the 8 GB / 16 GB row is **projected** from the 32 GB M5 `slots=16` footprint, where the OS page cache can hold the `13.31 GiB` pack):
 
-### Unified Memory Budgeting
+| Local Engine (`LOCAL_ENGINE`) | Weight Pack (On Disk) | Combined `phys_footprint` (`footprint -p`) | Warm ~265-tok p50 (M5 32 GB) | Minimum Mac RAM | Best Fit |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`turbo-fieldfare` — Tier A (`slots=16`)** | `.gturbo` (`13.31 GiB`) | **`~2.46 GiB`** (`1.96` probe + `0.50` adapter; `0` swaps) | `~3.07 s` (`4.22 s` cold) | **8 GB** *(projected)* | **8 GB & 16 GB MacBooks** (impossible with resident 26B packs; structured text decisions only) |
+| **`turbo-fieldfare` — Tier B (`slots=128`)** | `.gturbo` (`13.31 GiB`) | **`~11.46 GiB`** (`11.00` probe + `0.46` adapter) | **`~2.20 s`** (`2.43 s` diverse) | **24 GB** (`>= 22 GiB` auto-select) | **24–32 GB Macs** (`~8–10 GiB` less RAM than `diffgemma`, faster on cold/diverse prompts) |
+| **`diffgemma` (default)** | `.dgq` (`18.84 GiB`) | `~20.0–21.3 GiB` (at `--ctx 16384`–`32768`) | `~2.27 s` *(faster with shared prefix KV reuse)* | **32 GB** | **32 GB+ Macs** on macOS 15+, plain `dgem ask` chat, `:think`, or `32k` context |
 
-On macOS Apple Silicon, unified memory is shared between the CPU and the Metal GPU. To prevent macOS memory pressure or swap file thrashing:
+### Unified Memory Budgeting (`diffgemma`, 32 GB+ Macs)
+
+The canonical 4-bit `.dgq` pack (`mmastrac/diffgemma-26b-a4b-it-q4`) keeps precision-sensitive attention, norms, and embeddings in 16-bit while compressing MoE experts to 4-bit affine blocks (**18.84 GiB** resident). To prevent macOS swap thrashing on 32 GB Macs:
 
 | Configuration | Model Weights | KV Cache (Working Set) | Total Memory | Safe for 32 GB Mac? |
 | :--- | :--- | :--- | :--- | :--- |
@@ -38,7 +44,67 @@ On macOS Apple Silicon, unified memory is shared between the CPU and the Metal G
 
 ---
 
-## 3. Prerequisites
+## 2a. SSD-Streaming Metal 4 Engine (`LOCAL_ENGINE=turbo-fieldfare`, Experimental)
+
+`LOCAL_ENGINE=turbo-fieldfare` pairs `dgem`'s structured-readout HTTP adapter (`scripts/turbo_fieldfare_server.py`) with `TurboFieldfareDiffusionProbe` from [`ghchinoy/turbo-fieldfare`](https://github.com/ghchinoy/turbo-fieldfare) (branch `feat/diffusiongemma-probe`, built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0; see [`NOTICE`](https://github.com/GoogleCloudPlatform/dgem/blob/main/NOTICE)). Instead of keeping all 128 MoE experts resident in unified memory, it streams inactive experts directly from Apple Silicon NVMe SSD while keeping active slots cached in Metal 4 memory.
+
+### Capability Differences vs. `diffgemma`
+* **Structured text decisions only:** `turbo-fieldfare` handles `dgem decide`, `POST /v1/chat/completions` (two-message structured schema + text state), and `POST /v1/systemone` (canonical `{"state", "questions"}`), and returns HTTP `4xx` on `dgem ask` plain chat, `think > 0`, `steps > 1`, or multimodal image/audio/video inputs.
+* **Context & defaults:** Defaults to `4,096` max context tokens (configurable via `TURBO_FIELDFARE_MAX_CONTEXT`, vs. `32,768` in `diffgemma`), enforces DiffusionGemma's native 64-token diffusion block (`CANVAS_STEP=64`), and defaults omitted `seed_token` to `"fixed"` (overridable via `DEFAULT_SEED_TOKEN`).
+
+### Prerequisites (`turbo-fieldfare`)
+* **macOS 26+** on Apple Silicon (Metal 4 support required).
+* **Xcode / Swift 6.2+** (`swift --version`).
+* **Python 3.10+** with `transformers` installed in an isolated virtual environment (set `TURBO_FIELDFARE_PYTHON=/path/to/venv/bin/python`), plus `mlx` / `mlx-lm` if converting BF16 weights locally.
+* **Disk space:** `~13.3 GiB` for the `.gturbo` pack, plus **`~50 GB` temporary disk space** if downloading the official BF16 checkpoint for local shard-by-shard conversion.
+
+### Model Download, Shard-by-Shard Repack & Operational Lessons
+1. **Disable Xet for >5 GB Hugging Face downloads on macOS:** Set `HF_HUB_DISABLE_XET=1` when downloading large checkpoints on macOS to prevent signed `hf-xet` xorb URLs from expiring mid-transfer:
+   ```bash
+   HF_HUB_DISABLE_XET=1 hf download google/diffusiongemma-26B-A4B-it \
+     --local-dir model/diffusiongemma-bf16
+   ```
+2. **Prefer official BF16 shard-by-shard repack over `.dgq` re-quantization:** Convert the official `google/diffusiongemma-26B-A4B-it` BF16 shards shard-by-shard into MLX 4-bit/8-bit `g64` weights and repack into `.gturbo` (`~5 GB` peak RAM, `~75 s`, zero double-quantization error) rather than re-quantizing an already 4-bit `.dgq` `q4_block` pack.
+3. **Verify every `.gturbo` pack before serving:** Always build `TurboFieldfareRepack` and run its 37-file SHA-256 verifier (note `--verify-install --input-gturbo <path>`):
+   ```bash
+   swift build --package-path "$TURBO_FIELDFARE_SRC" -c release --product TurboFieldfareRepack
+   "$TURBO_FIELDFARE_SRC/.build/release/TurboFieldfareRepack" \
+     --verify-install --input-gturbo model/diffgemma.gturbo
+   # Or via Makefile (warns NOT VERIFIED if TurboFieldfareRepack is not built):
+   LOCAL_ENGINE=turbo-fieldfare TURBO_FIELDFARE_MODEL_DIR=model/diffgemma.gturbo make download
+   ```
+4. **Use bimodal cache slots (`16` or `128`) — avoid `32` and `64`:**
+   * **`--expert-cache-slots 16`** (`~2.46 GiB` combined / `~1.96 GiB` probe): recommended for **8 GB and 16 GB Macs**.
+   * **`--expert-cache-slots 128`** (`~11.46 GiB` combined / `~11.00 GiB` probe): recommended for **24 GB and 32 GB Macs**.
+   * **Avoid `32` and `64`:** intermediate slot counts thrash on 256-token prefills without saving SSD reads. When `TURBO_FIELDFARE_SLOTS` is unset (`0`), `scripts/turbo_fieldfare_server.py` auto-selects `16` (`< 22 GiB` host RAM) or `128` (`>= 22 GiB` host RAM) and warns if `32` or `64` is passed.
+5. **Keep `--prefill-chunk-tokens 256`:** Chunking prefill at 256 tokens (the script default) halves SSD expert reads per prompt compared to smaller chunks.
+6. **Tokenizer & port-8080 checks:** `scripts/serve_turbo_fieldfare.sh` automatically resolves the `.gturbo` pack's bundled `<model>/tokenizer/` directory (including `chat_template.jinja`) and checks for existing listeners on `:8080` before launching. If `:8080` is occupied by another local service, override with `TURBO_FIELDFARE_ADDR=127.0.0.1:8081`, then pass `-u http://127.0.0.1:8081/v1` to `dgem decide` or set `DGEM_LOCAL_URL=http://127.0.0.1:8081/v1` for `dgem serve`.
+
+### Launching with `LOCAL_ENGINE=turbo-fieldfare`
+
+```bash
+# 1. Clone the DiffusionGemma probe fork and build both probe + pack verifier
+git clone -b feat/diffusiongemma-probe https://github.com/ghchinoy/turbo-fieldfare.git ../turbo-fieldfare-dgem
+export TURBO_FIELDFARE_SRC="$(cd ../turbo-fieldfare-dgem && pwd)"
+export TURBO_FIELDFARE_PYTHON=/path/to/venv/bin/python
+LOCAL_ENGINE=turbo-fieldfare make setup
+swift build --package-path "$TURBO_FIELDFARE_SRC" -c release --product TurboFieldfareRepack
+
+# 2. Verify the .gturbo pack (37-file SHA-256)
+export TURBO_FIELDFARE_MODEL_DIR=/path/to/diffgemma.gturbo
+LOCAL_ENGINE=turbo-fieldfare make download
+
+# 3. Start local engine (:8080) + dgem gateway & Studio (:8090)
+LOCAL_ENGINE=turbo-fieldfare make local-up
+LOCAL_ENGINE=turbo-fieldfare make local-status
+
+# 4. Stop both services cleanly
+LOCAL_ENGINE=turbo-fieldfare make local-down
+```
+
+---
+
+## 3. Prerequisites (`diffgemma`)
 
 Ensure you have the following installed on your Mac:
 * **macOS 15+** with Apple Silicon (M1/M2/M3/M4/M5).

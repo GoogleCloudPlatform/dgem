@@ -192,7 +192,8 @@ def load_structured_server():
 def recommend_expert_cache_slots(total_ram_bytes: int | None = None) -> int:
     """Select optimal bimodal expert-cache slot count for Apple Silicon RAM tier.
 
-    Use slots=16 (~2.08 GiB) on 8-16 GiB Macs and slots=128 (~9.57 GiB) on >=24 GiB Macs.
+    Use slots=16 (~2.46 GiB combined / ~1.96 GiB probe) on 8-16 GiB Macs and
+    slots=128 (~11.46 GiB combined / ~11.00 GiB probe) on >=24 GiB Macs.
     Intermediate values (32, 64) thrash on 256-token prefills without saving SSD reads.
     """
     if total_ram_bytes is None:
@@ -210,7 +211,8 @@ def validate_slots_warning(slots: int) -> str | None:
     if slots in (32, 64):
         return (
             f"Warning: --expert-cache-slots={slots} falls in the thrashing band; "
-            "prefer 16 (8/16 GB Macs, ~2.1 GiB) or 128 (24/32 GB Macs, ~9.6 GiB)."
+            "prefer 16 (8/16 GB Macs, ~2.5 GiB combined / ~2.0 GiB probe) or "
+            "128 (24/32 GB Macs, ~11.5 GiB combined / ~11.0 GiB probe)."
         )
     return None
 

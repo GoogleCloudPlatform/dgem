@@ -33,8 +33,8 @@ fi
 if [[ -d "$MODEL_DIR" && -f "$MODEL_DIR/manifest.json" ]]; then
   echo "==> Found .gturbo model pack at $MODEL_DIR"
   if [[ -n "$REPACK_BIN" && -x "$REPACK_BIN" ]]; then
-    echo "==> Verifying SHA-256 manifest via $REPACK_BIN --verify-install..."
-    "$REPACK_BIN" --verify-install "$MODEL_DIR"
+    echo "==> Verifying SHA-256 manifest via $REPACK_BIN --verify-install --input-gturbo $MODEL_DIR..."
+    "$REPACK_BIN" --verify-install --input-gturbo "$MODEL_DIR"
   else
     echo "Warning: NOT VERIFIED: TurboFieldfareRepack not found; skipped SHA-256 manifest check." >&2
     echo "         Build TurboFieldfareRepack or set TURBO_FIELDFARE_REPACK_BIN to verify all digests." >&2
@@ -45,9 +45,9 @@ fi
 echo "No .gturbo pack found at $MODEL_DIR."
 echo ""
 echo "To prepare a DiffusionGemma 26B-A4B .gturbo pack (~13.3 GiB on disk):"
-echo "  1. Download official google/diffusiongemma-26B-A4B-it weights with Xet disabled on macOS:"
+echo "  1. Download official google/diffusiongemma-26B-A4B-it weights with Xet disabled on macOS (~50 GB temp disk):"
 echo "     HF_HUB_DISABLE_XET=1 hf download google/diffusiongemma-26B-A4B-it --local-dir model/diffusiongemma-bf16"
 echo "  2. Convert shard-by-shard to MLX 4-bit/8-bit g64 and repack to .gturbo into $MODEL_DIR."
-echo "  3. Verify with TurboFieldfareRepack --verify-install $MODEL_DIR."
+echo "  3. Verify with: TurboFieldfareRepack --verify-install --input-gturbo $MODEL_DIR"
 echo "  4. Start locally with: LOCAL_ENGINE=turbo-fieldfare TURBO_FIELDFARE_MODEL_DIR=$MODEL_DIR make local-up"
 exit 1

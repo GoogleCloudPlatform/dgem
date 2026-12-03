@@ -1,0 +1,45 @@
+dgem
+Copyright 2026 Google LLC
+
+This product includes software developed at Google LLC (https://github.com/GoogleCloudPlatform/dgem),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Software Attributions
+================================================================================
+
+1. vLLM Structured Server Reference (redistributed with patches)
+   Source:    https://github.com/vllm-project/vllm
+   Copyright: Copyright contributors to the vLLM project
+   License:   Apache License, Version 2.0
+   Usage:     deploy/cloudrun/server/structured_server.upstream.py (kept
+              byte-identical to upstream) and deploy/cloudrun/server/structured_server.py
+              (upstream + deploy/cloudrun/server/dgem.patch).
+
+2. TurboFieldfare (drumih/turbo-fieldfare) — external tool integration (not redistributed)
+   Source:    https://github.com/drumih/turbo-fieldfare
+   License:   Apache License, Version 2.0
+   Usage:     dgem's Apple Silicon SSD-streaming Metal 4 integration
+              (LOCAL_ENGINE=turbo-fieldfare, scripts/turbo_fieldfare_server.py,
+              scripts/*_turbo_fieldfare.sh, and Apple Silicon setup documentation)
+              targets TurboFieldfare's Swift + Metal 4 runtime and .gturbo format.
+              TurboFieldfare source code is not redistributed in this repository;
+              users building or distributing a TurboFieldfare binary must preserve
+              its Apache-2.0 LICENSE and THIRD_PARTY_NOTICES.md.
+
+3. diffgemma (mmastrac/diffgemma) — external tool integration (not redistributed)
+   Source:    https://github.com/mmastrac/diffgemma
+   License:   MIT (declared in upstream Cargo.toml)
+   Usage:     dgem's Rust + Metal Apple Silicon integration
+              (LOCAL_ENGINE=diffgemma, scripts/setup_diffgemma.sh,
+              scripts/download_model.sh, scripts/serve.sh, scripts/stop_server.sh).
+              Not redistributed in this repository.
+
+Scope notes:
+- Evaluation datasets under third_party/ carry their own per-directory LICENSE
+  files alongside the data.
+- Go and Decision Studio dependencies are declared in go.mod, examples/go.mod,
+  studio/package.json, and docs-site/package.json.
+- Model weights (including Google DiffusionGemma checkpoints and third-party
+  quantizations) are not included in this repository and remain governed by
+  their respective upstream license terms.
