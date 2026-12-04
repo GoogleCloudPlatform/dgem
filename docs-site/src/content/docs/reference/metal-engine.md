@@ -14,7 +14,7 @@ This guide covers setting up, running, and querying **[DiffusionGemma](https://g
 Unlike traditional autoregressive language models that generate text token-by-token from left to right, [DiffusionGemma](https://gemma.ai/models/diffusiongemma/) utilizes **discrete block diffusion**:
 * **Canvas-based generation**: It operates on a 256-token canvas with bidirectional cross-attention.
 * **Parallel denoising**: It iteratively denoises blocks of tokens in parallel, generating 15–20 tokens per forward pass.
-* **Fast structured decisions ("System-1" Judgment)**: By seeding a canvas with a predefined JSON template and leaving answer slots as noise, the model evaluates classification, categorization, and scale choices in **a single forward pass** (~880 ms on a warm prefix-cached short prompt in `diffgemma`, or ~2.2–3.1 s on a cold ~265-token prompt on Apple M5) without generating conversational filler.
+* **Fast structured decisions ("System-1" Judgment)**: By seeding a canvas with a predefined JSON template and leaving answer slots as noise, the model evaluates classification, categorization, and scale choices in **a single forward pass** (~0.98–1.62 s with shared-prefix KV reuse on `turbo-fieldfare` `slots=128`, ~880 ms on a warm prefix-cached short prompt in `diffgemma`, or ~2.2–3.1 s on a warm unshared ~265-token prompt on Apple M5) without generating conversational filler.
 
 ### Moving Beyond "Noul": The Boolean Decision
 
@@ -27,13 +27,13 @@ In early structured-decision schemas, binary decisions were labeled with the neo
 
 ## 2. Hardware & Memory Tiers (8 GB, 16 GB, and 32 GB Macs)
 
-[DiffusionGemma](https://gemma.ai/models/diffusiongemma/)'s full-precision BF16 checkpoint is ~50 GB. On Apple Silicon, choose between two local Metal engines via `LOCAL_ENGINE` (measurements below taken on **Apple M5, 32 GB unified memory, macOS 26.7.3**, single-sample `samples=1` structured reads; the 8 GB / 16 GB row is **projected** from the 32 GB M5 `slots=16` footprint, where the OS page cache can hold the `13.31 GiB` pack):
+[DiffusionGemma](https://gemma.ai/models/diffusiongemma/)'s full-precision BF16 checkpoint is ~50 GB. On Apple Silicon, `Makefile` defaults to `LOCAL_ENGINE=auto` (`scripts/detect_local_engine.sh`), which selects **`turbo-fieldfare`** on macOS 26+ Apple Silicon once `TurboFieldfareDiffusionProbe` and a `.gturbo` pack are installed, and falls back to **`diffgemma`** on macOS 15 or fresh installs (override anytime with `LOCAL_ENGINE=diffgemma|turbo-fieldfare`). Measurements below were taken on **Apple M5, 32 GB unified memory, macOS 26.7.3**, single-sample `samples=1` structured reads; the 8 GB / 16 GB row is **projected** from the 32 GB M5 `slots=16` footprint, where the OS page cache can hold the `13.31 GiB` pack:
 
-| Local Engine (`LOCAL_ENGINE`) | Weight Pack (On Disk) | Combined `phys_footprint` (`footprint -p`) | Warm ~265-tok p50 (M5 32 GB) | Minimum Mac RAM | Best Fit |
+| Local Engine (`LOCAL_ENGINE`) | Weight Pack (On Disk) | Combined `phys_footprint` (`footprint -p`) | Unshared ~265-tok / Shared-Prefix p50 (M5 32 GB) | Minimum Mac RAM | Best Fit |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`turbo-fieldfare` — Tier A (`slots=16`)** | `.gturbo` (`13.31 GiB`) | **`~2.46 GiB`** (`1.96` probe + `0.50` adapter; `0` swaps) | `~3.07 s` (`4.22 s` cold) | **8 GB** *(projected)* | **8 GB & 16 GB MacBooks** (impossible with resident 26B packs; structured text decisions only) |
-| **`turbo-fieldfare` — Tier B (`slots=128`)** | `.gturbo` (`13.31 GiB`) | **`~11.46 GiB`** (`11.00` probe + `0.46` adapter) | **`~2.20 s`** (`2.43 s` diverse) | **24 GB** (`>= 22 GiB` auto-select) | **24–32 GB Macs** (`~8–10 GiB` less RAM than `diffgemma`, faster on cold/diverse prompts) |
-| **`diffgemma` (default)** | `.dgq` (`18.84 GiB`) | `~20.0–21.3 GiB` (at `--ctx 16384`–`32768`) | `~2.27 s` *(faster with shared prefix KV reuse)* | **32 GB** | **32 GB+ Macs** on macOS 15+, plain `dgem ask` chat, `:think`, or `32k` context |
+| **`turbo-fieldfare` — Tier A (`slots=16`)** | `.gturbo` (`13.31 GiB`) | **`~2.46 GiB`** (`1.96` probe + `0.50` adapter; `+0.00 GiB` with KV reuse) | `~3.07 s` unshared / **`~1.16–1.18 s`** warm burst (`schema_first`) | **8 GB** *(projected)* | **8 GB & 16 GB MacBooks** (impossible with resident 26B packs; structured text decisions only) |
+| **`turbo-fieldfare` — Tier B (`slots=128`)** | `.gturbo` (`13.31 GiB`) | **`~11.46 GiB`** (`11.00` probe + `0.46` adapter) | **`~2.20 s`** unshared / **`~0.98–1.62 s`** shared-prefix (`schema_first`, `93%` reused) | **24 GB** (`>= 22 GiB` auto-select) | **24–32 GB Macs** (`~8–10 GiB` less RAM than `diffgemma`, 24–54% faster on shared-prefix calls) |
+| **`diffgemma` (macOS 15 / fresh-install fallback)** | `.dgq` (`18.84 GiB`) | `~20.0–21.3 GiB` (at `--ctx 16384`–`32768`) | `~2.27 s` unshared / `~2.12 s` shared-prefix | **32 GB** | **32 GB+ Macs** on macOS 15, plain `dgem ask` chat, `:think`, or `32k` context |
 
 ### Unified Memory Budgeting (`diffgemma`, 32 GB+ Macs)
 
@@ -51,9 +51,12 @@ The canonical 4-bit `.dgq` pack (`mmastrac/diffgemma-26b-a4b-it-q4`) keeps preci
 
 `LOCAL_ENGINE=turbo-fieldfare` pairs `dgem`'s structured-readout HTTP adapter (`scripts/turbo_fieldfare_server.py`) with `TurboFieldfareDiffusionProbe` from [`ghchinoy/turbo-fieldfare`](https://github.com/ghchinoy/turbo-fieldfare) (branch `feat/diffusiongemma-probe`, built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare), Apache-2.0; see [`NOTICE`](https://github.com/GoogleCloudPlatform/dgem/blob/main/NOTICE)). Instead of keeping all 128 MoE experts resident in unified memory, it streams inactive experts directly from Apple Silicon NVMe SSD while keeping active slots cached in Metal 4 memory.
 
-### Capability Differences vs. `diffgemma`
+### Capability Differences & Prefix KV Caching vs. `diffgemma`
 * **Structured text decisions only:** `turbo-fieldfare` handles `dgem decide`, `POST /v1/chat/completions` (two-message structured schema + text state), and `POST /v1/systemone` (canonical `{"state", "questions"}`), and returns HTTP `4xx` on `dgem ask` plain chat, `think > 0`, `steps > 1`, or multimodal image/audio/video inputs.
 * **Context & defaults:** Defaults to `4,096` max context tokens (configurable via `TURBO_FIELDFARE_MAX_CONTEXT`, vs. `32,768` in `diffgemma`), enforces DiffusionGemma's native 64-token diffusion block (`CANVAS_STEP=64`), and defaults omitted `seed_token` to `"fixed"` (overridable via `DEFAULT_SEED_TOKEN`).
+* **Single-prefix KV caching (`reused_tokens`, zero extra KV RAM):** `TurboFieldfareDiffusionProbe` reuses the longest matching causal prompt prefix across consecutive requests via safe KV rewind (`0/40` fixed-seed flips, `+0.00 GiB` RAM, safe SWA ring-wrap fallback past `1,280` tokens).
+  * Under **`layout="schema_first"`** (system/schema prompt before user state), repeated calls over the same policy reuse **`~93%`** of prompt tokens (`~1.62 s` steady p50 and **`~0.98 s`** warm burst at `slots=128`; **`~1.16–1.18 s`** warm burst at `slots=16`).
+  * Under default **`layout="document_first"`** (user state before schema), consecutive calls with different inputs diverge near token 34, while multi-read requests (`isolate: "all"` / `samples > 1`) reuse the `[preamble + user_state]` prefix across passes within the same call. Use `--layout schema_first` (or `DEFAULT_LAYOUT=schema_first` on local loopback) when calling one policy repeatedly for lowest latency.
 
 ### Prerequisites (`turbo-fieldfare`)
 * **macOS 26+** on Apple Silicon (Metal 4 support required).
@@ -242,7 +245,7 @@ The response includes `answers` and a comprehensive `diagnostics` object:
 * **`confidence`**: Mean probability of the winning choice.
 * **`stderr`**: Standard error computed across noise draws.
 * **`agreement`**: Proportion of noise draws that agreed on the winning label.
-* **`timing.reused_tokens`**: Indicates that the system prompt schema was reused directly from the KV cache (zero-recomputation prefill).
+* **`timing.reused_tokens`**: Number of prompt tokens reused directly from the KV cache (zero-recomputation prefill). On multi-read requests (`isolate: "all"` or `samples > 1`), `scripts/turbo_fieldfare_server.py` reports the single-read `max` clamped to `[0, prompt_tokens]` so `reused_tokens / prompt_tokens` stays on the same single-read basis (`<= 100%`).
 * **`samples.policy`**: When set to `"auto"`, the engine stops at 1 read if entropy is low (<0.10 nats), or automatically gathers up to 4 reads if ambiguity is detected.
 
 ---

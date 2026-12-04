@@ -903,10 +903,10 @@ go test ./pkg/template/... -run TestAllShippedTemplatesRenderAndValidate
 
 Each SWE template carries roughly `~550–900` tokens of static schema, chat framing, and `CANVAS_LEN = 64` overhead (exact counts depend on the template and tokenizer). Unified diffs and stack traces typically tokenize at **`~2.5–3.0` characters per token**, so large multi-file diffs or long CI logs (for example, an illustrative 200-line CI failure log of ~25k–30k characters) can easily exceed both `4,096` and `8,192` tokens.
 
-When calling `dgem decide` or `POST /api/decide` with large SWE payloads, implement a **caller-side pre-flight trimmer** sized to your endpoint's `MAX_MODEL_LEN` (matching `MAX_CONTEXT_CHARS = 8000` in `examples/agy-safety-gate/dgem_gate.py` for `4k` endpoints):
+When calling `dgem decide` or `POST /api/decide` with large SWE payloads, implement a **caller-side pre-flight trimmer** sized to your endpoint's `MAX_MODEL_LEN` (for comparison, `examples/agy-safety-gate/dgem_gate.py` caps shorter 2-slot prompts at `MAX_CONTEXT_CHARS = 8000` on `4k` endpoints):
 
-- **`4,096`-token endpoints (`MAX_MODEL_LEN=4096`):** keep total rendered state under **`~8,000` characters** (`~2,700–3,200` tokens at `2.5–3.0` chars/token + `~600–900` schema/canvas tokens $\le 4,096$).
-- **`8,192`-token endpoints (`MAX_MODEL_LEN=8192`):** keep total rendered state under **`~12,000–16,000` characters** (`~4,000–6,400` tokens + `~600–900` schema/canvas tokens $\le 8,192$).
+- **`4,096`-token endpoints (`MAX_MODEL_LEN=4096`):** keep total rendered state under **`~7,500` characters** (`~2,500–3,000` tokens at `2.5–3.0` chars/token + `~550–900` schema/canvas tokens $\le 3,900 \le 4,096$).
+- **`8,192`-token endpoints (`MAX_MODEL_LEN=8192`):** keep total rendered state under **`~12,000–16,000` characters** (`~4,000–6,400` tokens + `~550–900` schema/canvas tokens $\le 7,300 \le 8,192$).
 
 Recommended caller-side trimming strategies (the names below are descriptive patterns, not built-in CLI flags):
 
@@ -920,7 +920,7 @@ Recommended caller-side trimming strategies (the names below are descriptive pat
 4. **Issues, rules, changelogs, and summaries (`issue_body`, `repo_rules`, `changelog_excerpt`, `task_description`, `pr_summary`):**
    - Reserve full `repo_rules` (`R1`–`R6`) definitions and exact package/version headers (`keep`) before clipping larger diff/body fields; for long prose fields, keep **~65% head** + **~35% tail**.
 
-| Template | Recommended `8k`-Endpoint Field Budgets (`<= 12k` chars; scale diff/log/body ~0.65× for `4k` / `<= 8k` chars) |
+| Template | Recommended `8k`-Endpoint Field Budgets (`<= 12k` chars; scale diff/log/body ~0.6× for `4k` / `<= 7.5k` chars) |
 | :--- | :--- |
 | `swe_issue_readiness` | `issue_title` `400` (head/tail), `issue_body` `6,500` (head/tail), `repo_context` `3,500` (head/tail) |
 | `swe_model_router` | `task_description` `5,500` (head/tail), `candidate_files` `3,500` (head/tail), `repo_constraints` `2,000` (head/tail) |

@@ -15,26 +15,26 @@ Pick the option that matches your hardware.
 
 ### Option A: Mac with Apple Silicon (Metal), no Docker or cloud
 
-Pick the local engine that matches your Mac's unified memory and macOS version:
+`Makefile` defaults to `LOCAL_ENGINE=auto` (`scripts/detect_local_engine.sh`): on **macOS 26+ Apple Silicon (Metal 4)** it automatically selects **`turbo-fieldfare`** once `TurboFieldfareDiffusionProbe` and a `.gturbo` pack are installed locally, and falls back to **`diffgemma`** on macOS 15 or fresh installs (you can always override explicitly with `LOCAL_ENGINE=diffgemma` or `LOCAL_ENGINE=turbo-fieldfare`):
 
-- **32 GB+ Macs (self-installing default — `LOCAL_ENGINE=diffgemma`):** resident 4-bit `.dgq` pack (`~18.8 GiB` weights / `~20–21.3 GiB` working set). Supports structured decisions, `dgem ask` plain chat, `:think`, and `32,768`-token default context on macOS 15+.
-- **8 GB, 16 GB, or 32 GB Macs (experimental SSD-streaming Metal 4 — `LOCAL_ENGINE=turbo-fieldfare`):** built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare) (Apache-2.0) via the DiffusionGemma probe fork ([`ghchinoy/turbo-fieldfare`](https://github.com/ghchinoy/turbo-fieldfare), branch `feat/diffusiongemma-probe`). Uses **`~2.5 GiB` RAM** combined (`~2.0 GiB` Swift probe + `~0.5 GiB` HTTP adapter) at `slots=16` (projected for 8/16 GB Macs from 32 GB M5 measurements) or **`~11.5 GiB` RAM** combined at `slots=128` on 24–32 GB Macs. Requires macOS 26+, building the Swift fork locally, and preparing a `.gturbo` pack; **structured-decisions-only and text-only** (rejects `dgem ask` plain chat, `think > 0`, `steps > 1`, and images; defaults to `4,096` context and `seed_token="fixed"`).
+- **32 GB+ Macs (self-installing fallback — `LOCAL_ENGINE=diffgemma`):** resident 4-bit `.dgq` pack (`~18.8 GiB` weights / `~20–21.3 GiB` working set). Supports structured decisions, `dgem ask` plain chat, `:think`, and `32,768`-token default context on macOS 15+.
+- **8 GB, 16 GB, or 32 GB Macs (SSD-streaming Metal 4 — `LOCAL_ENGINE=turbo-fieldfare`):** built on [`drumih/turbo-fieldfare`](https://github.com/drumih/turbo-fieldfare) (Apache-2.0) via [`ghchinoy/turbo-fieldfare`](https://github.com/ghchinoy/turbo-fieldfare) (`feat/diffusiongemma-probe`). Uses **`~2.5 GiB` RAM** combined (`~2.0 GiB` Swift probe + `~0.5 GiB` HTTP adapter) at `slots=16` (projected for 8/16 GB Macs from 32 GB M5 measurements) or **`~11.5 GiB` RAM** combined at `slots=128` on 24–32 GB Macs, with single-prefix KV caching (`~0.98–1.62 s` warm shared-prefix p50 under `schema_first`). Requires macOS 26+, building the Swift fork locally, and preparing a `.gturbo` pack; **structured-decisions-only and text-only** (rejects `dgem ask` plain chat, `think > 0`, `steps > 1`, and images; defaults to `4,096` context and `seed_token="fixed"`).
 
 ```bash
-# Default (32 GB+ Mac, diffgemma — self-installing)
+# Default fresh install (LOCAL_ENGINE=auto -> diffgemma until turbo-fieldfare + .gturbo are installed)
 make setup       # check prerequisites and install diffgemma
 make download    # 4-bit model pack, ~18.8 GiB
 make local-up    # local engine on :8080 + dgem gateway and Decision Studio on :8090
 make local-status
 
-# Experimental 8 / 16 / 32 GB Mac (turbo-fieldfare; requires macOS 26+, local fork checkout & .gturbo pack)
+# 8 / 16 / 32 GB Mac with turbo-fieldfare (macOS 26+, fork checkout & .gturbo pack; auto-selected once installed)
 export TURBO_FIELDFARE_SRC=/path/to/turbo-fieldfare
 export TURBO_FIELDFARE_MODEL_DIR=/path/to/diffgemma.gturbo
 export TURBO_FIELDFARE_PYTHON=/path/to/venv/bin/python
 LOCAL_ENGINE=turbo-fieldfare make setup
-LOCAL_ENGINE=turbo-fieldfare make download     # verifies .gturbo SHA-256 when TurboFieldfareRepack is built
-LOCAL_ENGINE=turbo-fieldfare make local-up     # turbo_fieldfare_server.py auto-selects slots=16 (<22 GiB) or 128 (>=22 GiB)
-LOCAL_ENGINE=turbo-fieldfare make local-status
+LOCAL_ENGINE=turbo-fieldfare make download     # verifies .gturbo SHA-256 via TurboFieldfareRepack
+make local-up                                  # LOCAL_ENGINE=auto picks turbo-fieldfare; auto-sizes slots=16 (<22 GiB) or 128 (>=22 GiB)
+make local-status
 ```
 
 For structured text decisions, both engines serve `http://127.0.0.1:8080/v1` so `dgem decide`, `dgem serve`,
