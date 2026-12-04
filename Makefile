@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-.PHONY: help build run test fmt clean setup download serve stop gateway-up gateway-down local-up local-down local-status release bench install docs-build docs-dev cloudrun-deploy gce-deploy gce-teardown check-public docs-sync-check
+.PHONY: help build run test fmt clean setup download serve stop gateway-up gateway-down local-up local-down local-profile local-status release bench install docs-build docs-dev cloudrun-deploy gce-deploy gce-teardown check-public docs-sync-check
 
 .DEFAULT_GOAL := help
 
@@ -56,7 +56,12 @@ clean: ## Remove compiled binaries and temporary artifacts
 #   turbo-fieldfare: explicit SSD-streaming Metal 4 engine (8/16/32 GB Macs)
 #   diffgemma: explicit resident Rust + Metal engine (32 GB+ Macs)
 LOCAL_ENGINE ?= auto
-export LOCAL_ENGINE
+LOCAL_SLOTS ?= 0
+DOWNLOAD_ARGS ?=
+export LOCAL_ENGINE LOCAL_SLOTS
+
+local-profile: ## Show detected macOS/RAM profile, recommended engine, cache slots, and model status
+	@python3 scripts/local_installer.py --profile
 
 setup: ## Verify prerequisites and install local engine (LOCAL_ENGINE=auto|turbo-fieldfare|diffgemma)
 	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
@@ -67,11 +72,11 @@ setup: ## Verify prerequisites and install local engine (LOCAL_ENGINE=auto|turbo
 		*) echo "Error: unexpected engine '$$ENGINE'" >&2; exit 2 ;; \
 	esac
 
-download: ## Download/verify local model pack (LOCAL_ENGINE=auto|turbo-fieldfare|diffgemma)
+download: ## Download/verify local model pack (supports DOWNLOAD_ARGS="--resume|--verify-install|--discard-partial|--from-dgq ...")
 	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
 	echo "==> Resolved LOCAL_ENGINE=$$ENGINE (requested: $$LOCAL_ENGINE)"; \
 	case "$$ENGINE" in \
-		turbo-fieldfare) ./scripts/download_turbo_fieldfare.sh ;; \
+		turbo-fieldfare) ./scripts/download_turbo_fieldfare.sh $(DOWNLOAD_ARGS) ;; \
 		diffgemma) ./scripts/download_model.sh ;; \
 		*) echo "Error: unexpected engine '$$ENGINE'" >&2; exit 2 ;; \
 	esac
@@ -115,9 +120,10 @@ local-up: serve gateway-up ## Start full local stack: local engine (:8080, LOCAL
 
 local-down: gateway-down stop ## Stop full local stack: dgem gateway (:8090) + local engine (:8080)
 
-local-status: ## Check running status of local engine (:8080) and dgem gateway (:8090 or DGEM_GATEWAY_PORT)
+local-status: ## Check running status, RAM profile (slots), and model status of local engine (:8080) and dgem gateway (:8090 or DGEM_GATEWAY_PORT)
 	@ENGINE="$$(LOCAL_ENGINE="$$LOCAL_ENGINE" ./scripts/detect_local_engine.sh)" || exit $$?; \
 	echo "=== Local DiffusionGemma Services Status (LOCAL_ENGINE=$$LOCAL_ENGINE -> $$ENGINE) ==="
+	@python3 scripts/local_installer.py --profile --compact 2>/dev/null || true
 	@if [ -f turbo-fieldfare.pid ] && kill -0 $$(cat turbo-fieldfare.pid) 2>/dev/null; then \
 		echo "  • turbo-fieldfare:   RUNNING (PID $$(cat turbo-fieldfare.pid), port 8080)"; \
 	elif [ -f diffgemma.pid ] && kill -0 $$(cat diffgemma.pid) 2>/dev/null; then \
@@ -136,7 +142,8 @@ local-status: ## Check running status of local engine (:8080) and dgem gateway (
 	fi
 	@echo ""
 	@if curl -sf -m 1 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then \
-		echo "  ✓ Local Engine API:  http://127.0.0.1:8080/v1 (ready)"; \
+		HEALTH_INFO="$$(curl -sf -m 1 http://127.0.0.1:8080/health 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f" ({d[\"engine\"]}, slots={d[\"slots\"]})" if isinstance(d,dict) and d.get("engine") and d.get("slots") else "")' 2>/dev/null || true)"; \
+		echo "  ✓ Local Engine API:  http://127.0.0.1:8080/v1 (ready)$$HEALTH_INFO"; \
 	else \
 		echo "  ✗ Local Engine API:  offline"; \
 	fi
