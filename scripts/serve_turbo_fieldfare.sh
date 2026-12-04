@@ -25,7 +25,7 @@ LOG_FILE="turbo-fieldfare.log"
 PYTHON_BIN="${TURBO_FIELDFARE_PYTHON:-python3}"
 CHUNK_TOKENS="${TURBO_FIELDFARE_CHUNK_TOKENS:-256}"
 MAX_CONTEXT="${TURBO_FIELDFARE_MAX_CONTEXT:-4096}"
-SLOTS="${TURBO_FIELDFARE_SLOTS:-0}"
+SLOTS="${TURBO_FIELDFARE_SLOTS:-${LOCAL_SLOTS:-0}}"
 
 # Auto-detect TurboFieldfareDiffusionProbe binary if not explicitly set.
 SRC_DIR="${TURBO_FIELDFARE_SRC:-../turbo-fieldfare-dgem}"

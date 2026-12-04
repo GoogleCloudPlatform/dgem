@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -265,10 +266,18 @@ func TestTurboFieldfareLocalBackendAndProxyCompatibility(t *testing.T) {
 		t.Fatalf("proxyHTTPClient.Timeout = %v, want >= 60s for local SSD-streaming reads", proxyHTTPClient.Timeout)
 	}
 
-	// 2. Simulated local turbo-fieldfare HTTP server exposing /v1/models and /v1/chat/completions.
+	// 2. Simulated local turbo-fieldfare HTTP server exposing /health, /v1/models, and /v1/chat/completions.
 	mockTF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "ok",
+				"engine": "turbo-fieldfare",
+				"model":  "turbo-fieldfare/diffusiongemma-26b-a4b-it",
+				"slots":  128,
+				"ready":  true,
+			})
 		case "/v1/models", "/models":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"object": "list",
@@ -347,6 +356,12 @@ func TestTurboFieldfareLocalBackendAndProxyCompatibility(t *testing.T) {
 	}
 	if st.Model != "turbo-fieldfare/diffusiongemma-26b-a4b-it" {
 		t.Errorf("local status model = %q, want turbo-fieldfare/diffusiongemma-26b-a4b-it", st.Model)
+	}
+	if !strings.Contains(st.GPUTier, "turbo-fieldfare") || !strings.Contains(st.GPUTier, "slots=128") {
+		t.Errorf("local status gpu_tier = %q, want turbo-fieldfare and slots=128", st.GPUTier)
+	}
+	if !strings.Contains(st.Detail, "slots=128") {
+		t.Errorf("local status detail = %q, want slots=128", st.Detail)
 	}
 
 	// 3. Concurrent proxy calls under -race to verify lossless logprobs pass through and Cloud Run state stays untouched.
