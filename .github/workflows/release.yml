@@ -25,9 +25,11 @@ permissions:
 jobs:
   release:
     name: Build & Attach Release Archives
+    if: github.repository == 'GoogleCloudPlatform/dgem'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+      id-token: write
     steps:
       - name: Checkout tag
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -103,23 +105,67 @@ jobs:
           )
           ls -lh dist/release
 
-      - name: Attach archives to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Clean up stale releases from staging repo
         run: |
           set -euo pipefail
-          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release create "${RELEASE_TAG}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --draft \
-              --verify-tag \
-              --title "dgem ${RELEASE_TAG}" \
-              --notes "Draft release created automatically for tag ${RELEASE_TAG}. Add release notes from CHANGELOG.md before publishing."
-          fi
+          packages=$(gcloud artifacts packages list \
+            --project="oss-exit-gate-prod" \
+            --location="us" \
+            --repository="dgem--githubreleases" \
+            --format="value(name)" 2>/dev/null || true)
+          for pkg in ${packages}; do
+            gcloud artifacts packages delete "${pkg}" \
+              --project="oss-exit-gate-prod" \
+              --location="us" \
+              --repository="dgem--githubreleases" \
+              --quiet || true
+          done
 
-          gh release upload "${RELEASE_TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --clobber \
-            dist/release/dgem_*.tar.gz \
-            dist/release/SHA256SUMS
+      - name: Stage release archives and trigger OSS Exit Gate
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          MANIFEST_FILE="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -f "${MANIFEST_FILE}"' EXIT
+          PKG_VERSION="$(printf '%s' "${RELEASE_TAG#v}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
+          PKG_VERSION="${PKG_VERSION:-0.0.0}"
+          gcloud artifacts generic upload \
+            --project=oss-exit-gate-prod \
+            --repository=dgem--githubreleases \
+            --location=us \
+            --package=dgem \
+            --version="${PKG_VERSION}" \
+            --source-directory=dist/release
+          python3 - <<'PY' > "${MANIFEST_FILE}"
+          import json, os, re
+          tag = os.environ['RELEASE_TAG']
+          is_pre = bool(re.search(r'-(alpha|beta|rc|pre|dev)', tag, re.IGNORECASE))
+          manifest = {
+              'publish_all': True,
+              'registry_config': {
+                  'github_releases': {
+                      'name': f'dgem {tag}',
+                      'tag': tag,
+                      'is_latest': False,
+                      'is_draft': True,
+                      'is_prerelease': is_pre,
+                  }
+              }
+          }
+          print(json.dumps(manifest, indent=2))
+          PY
+          unset CLOUDSDK_CORE_PROJECT
+          gcloud storage cp --if-generation-match=0 "${MANIFEST_FILE}" \
+            "gs://oss-exit-gate-prod-projects-bucket/dgem/githubreleases/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
