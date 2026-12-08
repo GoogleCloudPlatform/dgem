@@ -106,6 +106,7 @@ class _MockWorker:
         null_timings: bool = False,
         probe_error: str | None = None,
         reused_tokens: int = 0,
+        reused_tokens_seq: list[int] | None = None,
     ) -> None:
         self.ready = ready
         self.delay_s = delay_s
@@ -113,6 +114,8 @@ class _MockWorker:
         self.null_timings = null_timings
         self.probe_error = probe_error
         self.reused_tokens = reused_tokens
+        self.reused_tokens_seq = list(reused_tokens_seq) if reused_tokens_seq is not None else None
+        self._reused_seq_idx = 0
         self.calls: list[dict[str, Any]] = []
         self._calls_lock = threading.Lock()
 
@@ -140,6 +143,11 @@ class _MockWorker:
                     "candidate_token_ids": [list(c) for c in candidate_token_ids],
                 }
             )
+            if self.reused_tokens_seq:
+                reused_val = self.reused_tokens_seq[self._reused_seq_idx % len(self.reused_tokens_seq)]
+                self._reused_seq_idx += 1
+            else:
+                reused_val = self.reused_tokens
         slots = []
         for row, cids in zip(mask_rows, candidate_token_ids):
             raw_lps = [-0.1 if i == 0 else -2.3 - 0.5 * i for i in range(len(cids))]
@@ -168,7 +176,7 @@ class _MockWorker:
             "denoiseMs": None if self.null_timings else 369.2,
             "headMs": None if self.null_timings else 10.3,
             "promptTokens": len(prompt_tokens),
-            "reusedTokens": None if self.null_timings else self.reused_tokens,
+            "reusedTokens": None if self.null_timings else reused_val,
             "canvasTokens": len(canvas_tokens),
             "slots": slots,
         }
@@ -1025,7 +1033,10 @@ class TestTurboFieldfareServer(unittest.TestCase):
             tfs.TurboFieldfareEngine(ss=self.ss, tokenizer=self.tok, worker=self.worker)
 
     def test_reused_tokens_accumulates_across_isolated_and_multi_sample_reads(self) -> None:
-        self.worker.reused_tokens = 32
+        # Vary reusedTokens across the 4 worker reads ([12, 32, 8, 24]) so a plain
+        # assignment instead of max() would fail (returning 24 instead of 32).
+        self.worker.reused_tokens_seq = [12, 32, 8, 24]
+        self.worker._reused_seq_idx = 0
         code, parsed = self._req(
             "POST",
             "/v1/systemone",
@@ -1047,6 +1058,7 @@ class TestTurboFieldfareServer(unittest.TestCase):
         self.assertLessEqual(timing["reused_tokens"], timing["prompt_tokens"])
 
         # Oversized reusedTokens from a probe is clamped to prompt_tokens (<= 100% hit rate).
+        self.worker.reused_tokens_seq = None
         self.worker.reused_tokens = 99999
         code_clamp, parsed_clamp = self._req(
             "POST",
