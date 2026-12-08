@@ -4,13 +4,20 @@ Versioning: `vMAJOR.MINOR.PATCH`. **Major:** breaking API or response changes. *
 changes, new features. **Patch:** fixes. Releases are git tags (`make release VERSION=vX.Y.Z`); build the serving
 image for a release in your own project with `make cloudrun-build`.
 
-## Unreleased
+## v0.5.0 (2026-12-07)
 
-- **Safe `LOCAL_ENGINE=auto` default for Apple Silicon local stack (`Makefile`, `scripts/detect_local_engine.sh`).**
-  Resolves `LOCAL_ENGINE=auto` to `turbo-fieldfare` on macOS 26+ Apple Silicon when `TurboFieldfareDiffusionProbe`
-  and a `.gturbo` pack are already installed locally, while falling back automatically to `diffgemma` on macOS 15,
-  non-Darwin hosts, or fresh installs without `.gturbo` weights (preserving explicit `LOCAL_ENGINE=diffgemma|turbo-fieldfare`
-  overrides and rejecting unknown values with exit code `2`).
+Apple Silicon Metal 4 local engine (`LOCAL_ENGINE=turbo-fieldfare` & `LOCAL_ENGINE=auto`), unified macOS onboarding/installer, SWE System-1 policy suite, Python ADK/LangGraph safety guard, serving/client temperature-logprobs fixes, and Apache-2.0 `NOTICE` release packaging.
+
+- **Apple Silicon SSD-streaming Metal 4 local engine, `LOCAL_ENGINE=auto` default, and KV prefix caching (`Makefile`, `scripts/turbo_fieldfare_server.py`, `scripts/detect_local_engine.sh`, `scripts/setup_turbo_fieldfare.sh`, `scripts/serve_turbo_fieldfare.sh`, `scripts/stop_turbo_fieldfare.sh`, `cmd/mcp.go`, `pkg/client/`, `.github/workflows/`).**
+  Adds `LOCAL_ENGINE=turbo-fieldfare` built on `drumih/turbo-fieldfare` (Apache-2.0) via `ghchinoy/turbo-fieldfare` (`feat/diffusiongemma-probe`), enabling local DiffusionGemma 26B-A4B structured text decisions on 8 GB / 16 GB Macs (`slots=16`, ~2.5 GiB RAM) and 24–32 GB Macs (`slots=128`, ~11.5 GiB RAM). Defaults `LOCAL_ENGINE=auto` to `turbo-fieldfare` on macOS 26+ Apple Silicon when `TurboFieldfareDiffusionProbe` and a `.gturbo` pack are installed locally, falling back automatically to `diffgemma` on macOS 15, non-Darwin hosts, or fresh installs (preserving explicit `LOCAL_ENGINE=diffgemma|turbo-fieldfare` overrides and rejecting unknown values with exit code `2`). Ships a hardened HTTP/1.1 adapter with canonical `/v1/systemone` parity, native `CANVAS_STEP=64` and `DEFAULT_SEED_TOKEN="fixed"`, dynamic `/v1/models` ID discovery, single-prefix KV cache `diagnostics.timing.reused_tokens` telemetry (single-read `max` basis), and CI unit-test coverage.
+- **Unified macOS onboarding profile, resumable `.gturbo` installer, and local status surfacing (`scripts/local_installer.py`, `scripts/download_turbo_fieldfare.sh`, `Makefile`, `cmd/mcp.go`).**
+  Adds `make local-profile` and `scripts/local_installer.py` supporting `--profile`, `--verify-install` (built-in cryptographic SHA-256 manifest verification chaining into `TurboFieldfareRepack`), `--resume` / `--discard-partial` / `--download-hf` (`HF_HUB_DISABLE_XET=1`, atomic `.tmp`/`.partial` shard-by-shard BF16 repack), and non-destructive `--from-dgq` migration guidance. Enriches `make local-status`, `GET /api/status` (Decision Studio), and `get_health_and_gpu_status` MCP telemetry with active local engine and cache-slot (`slots=16|128`) details.
+- **Eight SWE System-1 lifecycle policies, `tool_safety_gate` build-trap hardening, and chunking contract (`templates/swe/`, `templates/tool_safety_gate.json.tmpl`, `pkg/template/`, `docs/policies/templates.md`).**
+  Adds eight P0 software-engineering `.json.tmpl` policies with companion `.examples.json` suites (`swe_issue_readiness`, `swe_model_router`, `agent_loop_detector`, `test_integrity_gate`, `agents_md_compliance`, `ci_failure_triage`, `pr_automerge_gate`, `dep_bump_risk`), adds untrusted-DATA prompt-injection guards to `swe_model_router` and `agent_loop_detector`, hardens `tool_safety_gate` against poisoned `Makefile` / `conftest.py` / `npm postinstall` build hooks, documents `4k`/`8k` caller-side diff and CI-log trimming budgets, and adds JSX-braces template rendering coverage.
+- **Async-safe Google ADK, LangGraph, and Gemini CLI safety guard (`examples/python-adk-guard/`, `examples/agy-safety-gate/`).**
+  Adds `examples/python-adk-guard/` (`adk_guard.py`, `test_adk_guard.py`, Gemini extension and hooks examples) integrating `dgem` `tool_safety_gate` with Google ADK, LangGraph, and Gemini CLI, and gates unescalated hesitation checks on both `action_hazard` and `intent_origin` across `adk_guard.py` and `examples/agy-safety-gate/dgem_gate.py`.
+- **Serving keep-alive JSON guard, temperature-scaled logprobs composition, and Apache-2.0 `NOTICE` bundling (`deploy/cloudrun/server/structured_server.py`, `dgem.patch`, `pkg/client/temperature.go`, `pkg/permutation/`, `cmd/cascade_gemini.go`, `cmd/policy_temperature.go`, `NOTICE`, `.github/workflows/release.yml`, `docs/`, `docs-site/`).**
+  Guards upstream keep-alive pool JSON decoding in `structured_server.py`, composes temperature scaling accurately from lossless per-question logprobs across `pkg/client`, `pkg/permutation`, and `cmd/cascade_gemini.go`, bundles third-party Apache-2.0 `NOTICE` attribution into release tarballs, and updates Apple Silicon deployment and Metal engine documentation across `docs/` and `docs-site/`.
 
 ## v0.4.4 (2026-11-21)
 
