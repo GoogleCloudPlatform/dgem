@@ -1048,29 +1048,54 @@ func CheckHealthAndGPUStatusForBackend(ctx context.Context, userEmail, backendOv
 		if modelName == "" {
 			modelName = defaultLocalModel
 		}
-		healthURL := strings.TrimSuffix(targetLocalURL, "/")
-		if !strings.HasSuffix(healthURL, "/v1") {
-			healthURL = healthURL + "/v1"
-		}
-		healthURL = healthURL + "/models"
+		localBase := strings.TrimSuffix(strings.TrimSuffix(targetLocalURL, "/"), "/v1")
+		modelsURL := localBase + "/v1/models"
 		isReady := false
-		detail := fmt.Sprintf("Local diffgemma endpoint %s is unreachable.", targetLocalURL)
-		if resp, err := (&http.Client{Timeout: 1500 * time.Millisecond}).Get(healthURL); err == nil {
-			if resp.StatusCode == http.StatusOK {
-				isReady = true
-				if !modelExplicit {
-					var ml struct {
-						Data []struct {
-							ID string `json:"id"`
-						} `json:"data"`
+		gpuTier := "Apple Silicon Metal (Unified Memory)"
+		detail := fmt.Sprintf("Local Apple Silicon Metal endpoint %s is unreachable.", targetLocalURL)
+		localProbeClient := &http.Client{Timeout: 1500 * time.Millisecond}
+		if req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil); reqErr == nil {
+			if resp, err := localProbeClient.Do(req); err == nil {
+				if resp.StatusCode == http.StatusOK {
+					isReady = true
+					if !modelExplicit {
+						var ml struct {
+							Data []struct {
+								ID string `json:"id"`
+							} `json:"data"`
+						}
+						if decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ml); decErr == nil && len(ml.Data) > 0 && strings.TrimSpace(ml.Data[0].ID) != "" {
+							modelName = strings.TrimSpace(ml.Data[0].ID)
+						}
 					}
-					if decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ml); decErr == nil && len(ml.Data) > 0 && strings.TrimSpace(ml.Data[0].ID) != "" {
-						modelName = strings.TrimSpace(ml.Data[0].ID)
-					}
+					detail = fmt.Sprintf("Local Apple Silicon Metal engine (%s) is Warm & Ready at %s.", modelName, targetLocalURL)
 				}
-				detail = fmt.Sprintf("Local Apple Silicon Metal engine (%s) is Warm & Ready at %s.", modelName, targetLocalURL)
+				resp.Body.Close()
 			}
-			resp.Body.Close()
+		}
+		if isReady {
+			// Best-effort /health inspection to surface active engine & RAM cache-slot profile
+			// (e.g. turbo-fieldfare slots=16|128) in /api/status and Decision Studio.
+			if hReq, hReqErr := http.NewRequestWithContext(ctx, http.MethodGet, localBase+"/health", nil); hReqErr == nil {
+				if hResp, hErr := (&http.Client{Timeout: 500 * time.Millisecond}).Do(hReq); hErr == nil {
+					if hResp.StatusCode == http.StatusOK {
+						var h struct {
+							Engine string `json:"engine"`
+							Slots  int    `json:"slots"`
+						}
+						if decErr := json.NewDecoder(io.LimitReader(hResp.Body, 64<<10)).Decode(&h); decErr == nil && strings.EqualFold(strings.TrimSpace(h.Engine), "turbo-fieldfare") {
+							if h.Slots > 0 {
+								gpuTier = fmt.Sprintf("Apple Silicon Metal 4 (turbo-fieldfare, slots=%d)", h.Slots)
+								detail = fmt.Sprintf("Local Apple Silicon Metal 4 engine (turbo-fieldfare, slots=%d, %s) is Warm & Ready at %s.", h.Slots, modelName, targetLocalURL)
+							} else {
+								gpuTier = "Apple Silicon Metal 4 (turbo-fieldfare)"
+								detail = fmt.Sprintf("Local Apple Silicon Metal 4 engine (turbo-fieldfare, %s) is Warm & Ready at %s.", modelName, targetLocalURL)
+							}
+						}
+					}
+					hResp.Body.Close()
+				}
+			}
 		}
 		gpuStateMu.RLock()
 		lastReadMs := lastLocalReadoutLatencyMs
@@ -1098,7 +1123,7 @@ func CheckHealthAndGPUStatusForBackend(ctx context.Context, userEmail, backendOv
 			EstimatedWakeSeconds: 0,
 			UpstreamURL:          targetLocalURL,
 			Model:                modelName,
-			GPUTier:              "Apple Silicon Metal (Unified Memory)",
+			GPUTier:              gpuTier,
 			TemplatesAvailable:   len(catalog),
 			AuthenticatedUser:    userEmail,
 			Detail:               detail,
