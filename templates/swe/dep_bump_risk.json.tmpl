@@ -22,23 +22,23 @@
       {
         "id": "disposition",
         "type": "choice",
-        "instructions": "What review and merge action should be taken on this dependency bump?",
+        "instructions": "What review and merge action should be taken on this dependency bump? Reserve auto_merge for clean patch bumps (bug fixes/metadata only) or dev/docs-only updates, and use ci_only_verify for backward-compatible minor bumps (new optional features or unused deprecations).",
         "options": [
           {
             "name": "auto_merge",
-            "description": "Clean patch or safe minor bump with no breaking changes, no install-script additions, and clean lockfile diff; safe to auto-merge once CI passes."
+            "description": "Clean patch bump (x.y.Z -> x.y.Z+1) or dev/docs-only update with bug fixes or internal cleanup only, no new APIs or deprecations, no breaking changes, no install-script additions, and a clean lockfile diff; safe to auto-merge once CI passes."
           },
           {
             "name": "ci_only_verify",
-            "description": "Low-to-moderate change where passing build, unit, and integration CI checks are sufficient without deep code audit."
+            "description": "Backward-compatible minor bump (x.Y.z -> x.Y+1.0, including non-breaking 0.x minor releases) adding optional features, performance updates, or deprecations of unused APIs, with clean lockfile diff and no new lifecycle scripts; passing build, unit, and integration CI checks are sufficient without deep code audit."
           },
           {
             "name": "manual_review",
-            "description": "Contains breaking API changes, major/0.x minor bump, newly added lifecycle scripts, or call-site impacts requiring human verification."
+            "description": "Contains breaking API changes, major version jump (X.y.z -> X+1.0.0), breaking 0.x minor bump, newly added install/prepare lifecycle scripts, or direct call-site impacts requiring human verification."
           },
           {
             "name": "block",
-            "description": "Malformed lockfile diff (e.g., strips security overrides or fails to resolve the target CVE), unvetted suspicious install script, or known incompatible major break."
+            "description": "Malformed or tampered lockfile diff (e.g., strips security overrides, introduces unexpected transitive downgrades, or fails to resolve the target CVE), unvetted/suspicious install script, or known incompatible major break."
           }
         ]
       }

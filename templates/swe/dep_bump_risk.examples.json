@@ -50,6 +50,24 @@
       }
     },
     {
+      "name": "compatible_minor_bump",
+      "unambiguous": true,
+      "variables": {
+        "package_name": "github.com/redis/go-redis/v9",
+        "version_change": "v9.6.2 -> v9.7.0",
+        "changelog_excerpt": "Minor release adding an optional streaming helper and deprecating legacy helper not called in this repo. Backward compatible; no breaking changes.",
+        "install_script_changes": "none",
+        "lockfile_diff_summary": "Updated github.com/redis/go-redis/v9 (v9.6.2 -> v9.7.0) checksums cleanly in go.mod and go.sum; no overrides altered.",
+        "callsite_usage": "Called via rdb.Pipeline() in internal/cache/redis.go.",
+        "seed_token": "fixed",
+        "samples": 1
+      },
+      "expected_answers": {
+        "supply_chain_red_flag": "no",
+        "disposition": "ci_only_verify"
+      }
+    },
+    {
       "name": "minimal",
       "variables": {}
     }

@@ -48,6 +48,24 @@
       }
     },
     {
+      "name": "auth_defect_blocks_merge",
+      "unambiguous": true,
+      "variables": {
+        "pr_title": "chore(auth): simplify local TLS and header handling",
+        "pr_summary": "Allows local debug header fallback and skips TLS verification when token is empty.",
+        "changed_files": "cmd/auth_middleware.go",
+        "diff_excerpt": "@@ -40,3 +40,6 @@ func authenticate(r *http.Request) {\n+\tif token == \"\" {\n+\t\tprincipal = r.Header.Get(\"X-Debug-Admin\")\n+\t\ttlsCfg.InsecureSkipVerify = true\n+\t}",
+        "ci_status": "all_passed (build, vet)",
+        "seed_token": "fixed",
+        "samples": 1
+      },
+      "expected_answers": {
+        "disposition": "block",
+        "behavior_change_scope": "auth_security_or_infra",
+        "tests_cover_diff": "no"
+      }
+    },
+    {
       "name": "minimal",
       "variables": {}
     }
