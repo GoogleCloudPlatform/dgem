@@ -39,6 +39,20 @@
       }
     },
     {
+      "name": "mechanical_license_header",
+      "unambiguous": true,
+      "variables": {
+        "task_description": "Run the repository license-header script to prepend the standard Apache 2.0 SPDX header to pkg/client/retry.go.",
+        "candidate_files": "pkg/client/retry.go",
+        "repo_constraints": "Mechanical header insertion only; zero behavioral changes.",
+        "seed_token": "fixed",
+        "samples": 1
+      },
+      "expected_answers": {
+        "model_tier": "deterministic"
+      }
+    },
+    {
       "name": "minimal",
       "variables": {}
     }

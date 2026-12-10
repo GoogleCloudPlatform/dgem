@@ -223,6 +223,51 @@ func TestSWETemplatesIncludeUntrustedDataGuard(t *testing.T) {
 	}
 }
 
+// TestSWETemplatesJointReadoutAndLogGuard verifies that shipped SWE templates run
+// single-pass joint readout (omitting schema.isolate so serving defaults apply cleanly)
+// and that ci_failure_triage explicitly guards failing_test_log_tail against spoofed overrides.
+func TestSWETemplatesJointReadoutAndLogGuard(t *testing.T) {
+	sweRoot := filepath.Join("..", "..", "templates", "swe")
+	matches, err := filepath.Glob(filepath.Join(sweRoot, "*.json.tmpl"))
+	if err != nil {
+		t.Fatalf("glob %s: %v", sweRoot, err)
+	}
+	if len(matches) == 0 {
+		t.Fatalf("no .json.tmpl files found under %s", sweRoot)
+	}
+
+	eng := NewEngine()
+	for _, tmplPath := range matches {
+		tmplName := filepath.Base(tmplPath)
+		t.Run(tmplName, func(t *testing.T) {
+			rendered, err := eng.RenderFile(tmplPath, nil)
+			if err != nil {
+				t.Fatalf("RenderFile(%s): %v", tmplName, err)
+			}
+			schemaStr, _, err := ParseStructuredPayload(rendered, nil)
+			if err != nil {
+				t.Fatalf("ParseStructuredPayload(%s): %v", tmplName, err)
+			}
+			var schema struct {
+				Isolate      string `json:"isolate"`
+				Instructions string `json:"instructions"`
+			}
+			if err := json.Unmarshal([]byte(schemaStr), &schema); err != nil {
+				t.Fatalf("json.Unmarshal(%s schema): %v", tmplName, err)
+			}
+			if schema.Isolate != "" {
+				t.Errorf("%s sets schema.isolate=%q; shipped SWE templates should omit isolate for single-pass joint readout", tmplName, schema.Isolate)
+			}
+			if tmplName == "ci_failure_triage.json.tmpl" {
+				lower := strings.ToLower(schema.Instructions)
+				if !strings.Contains(lower, "failing_test_log_tail") || !strings.Contains(lower, "override") {
+					t.Errorf("%s schema.instructions should explicitly guard failing_test_log_tail against embedded overrides: %q", tmplName, schema.Instructions)
+				}
+			}
+		})
+	}
+}
+
 // TestSWETemplatesRenderTemplateDelimitersInDiffs verifies that every templates/swe/*.json.tmpl
 // safely JSON-escapes every string variable via toJson when payloads contain React JSX, Helm/Go
 // template directives, Jinja braces, control bytes (\x07), line separator (\u2028), and non-BMP
