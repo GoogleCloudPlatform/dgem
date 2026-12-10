@@ -376,8 +376,20 @@ def parse_schema(value):
         "layout": layout,
         "seed_token": seed_token,
         "labels": label_set,
-        "format": "lines" if len(qs) <= 10 else "indexed",
+        "format": _schema_format(qs),
     }
+
+
+def _schema_format(qs):
+    """dgem: pick the answer template format. Small schemas (<=10) use 'lines'; larger schemas use compact
+    'indexed' ('0yes 1no') when every id ends in an ASCII digit (digits never BPE-merge with labels) and
+    'indexed_colon' ('id:label') otherwise so letter- or punctuation-ending ids like 'has_forklift' cannot
+    BPE-merge with labels ('has_forkliftno')."""
+    if len(qs) <= 10:
+        return "lines"
+    if all(q["id"][-1].isascii() and q["id"][-1].isdigit() for q in qs):
+        return "indexed"
+    return "indexed_colon"
 
 
 # Answer template shape: (join between questions, what precedes the label,
@@ -399,6 +411,12 @@ FORMATS = {
         "{id}",
         "Reply on one line with each question's id immediately followed by its "
         "label, separated by single spaces.",
+    ),
+    "indexed_colon": (
+        " ",
+        "{id}:",
+        'Reply on one line with each question\'s id and label formatted as "id:label", '
+        "separated by single spaces.",
     ),
 }
 
