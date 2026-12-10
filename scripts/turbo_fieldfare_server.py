@@ -70,6 +70,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STRUCTURED_SERVER_PATH = REPO_ROOT / "deploy" / "cloudrun" / "server" / "structured_server.py"
 DEFAULT_MODEL_ID = "turbo-fieldfare/diffusiongemma-26b-a4b-it"
+DEFAULT_TOKENIZER_BACKEND = "auto"
+VALID_TOKENIZER_BACKENDS = ("auto", "tokenizers", "transformers")
 DEFAULT_MAX_BODY_BYTES = 16 << 20
 DEFAULT_HTTP_IDLE_TIMEOUT_S = 120.0
 DEFAULT_MAX_INFLIGHT = 8
@@ -163,7 +165,12 @@ def parse_seed(request_body: dict[str, Any]) -> int:
 
 
 def load_structured_server():
-    """Import deploy/cloudrun/server/structured_server.py without leaking sys.modules stubs."""
+    """Import deploy/cloudrun/server/structured_server.py without importing transformers or leaking stubs.
+
+    structured_server.py only references AutoTokenizer inside its ``__main__`` block; stubbing
+    ``transformers`` when it is not already loaded avoids pulling ~450 MiB of transformers/numpy
+    modules into memory when the lightweight ``tokenizers`` backend is active.
+    """
     previous_pybase64 = sys.modules.get("pybase64", _MISSING)
     previous_transformers = sys.modules.get("transformers", _MISSING)
     installed_pybase64 = False
@@ -173,13 +180,10 @@ def load_structured_server():
         sys.modules["pybase64"] = base64
         installed_pybase64 = True
     if previous_transformers is _MISSING:
-        try:
-            importlib.import_module("transformers")
-        except ImportError:
-            stub = types.ModuleType("transformers")
-            stub.AutoTokenizer = None  # type: ignore[attr-defined]
-            sys.modules["transformers"] = stub
-            installed_transformers_stub = True
+        stub = types.ModuleType("transformers")
+        stub.AutoTokenizer = None  # type: ignore[attr-defined]
+        sys.modules["transformers"] = stub
+        installed_transformers_stub = True
 
     try:
         spec = importlib.util.spec_from_file_location(
@@ -195,6 +199,277 @@ def load_structured_server():
             sys.modules.pop("pybase64", None)
         if installed_transformers_stub:
             sys.modules.pop("transformers", None)
+
+
+def _strip_thinking_channels(text: str) -> str:
+    """Match DiffusionGemma chat_template.jinja strip_thinking macro on model turns."""
+    out: list[str] = []
+    for part in text.split("<channel|>"):
+        if "<|channel>" in part:
+            out.append(part.split("<|channel>", 1)[0])
+        else:
+            out.append(part)
+    return "".join(out).strip()
+
+
+def _render_message_content(content: Any, *, is_system: bool, is_model: bool) -> str:
+    if isinstance(content, str):
+        return _strip_thinking_channels(content) if is_model else content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if is_system:
+                parts.append(str(item.get("text", "")).strip() + " ")
+            elif item.get("type") == "text":
+                raw = str(item.get("text", ""))
+                parts.append(_strip_thinking_channels(raw) if is_model else raw.strip())
+        return "".join(parts)
+    return ""
+
+
+def render_gemma4_chat_prompt(
+    messages: list[dict[str, Any]],
+    *,
+    bos_token: str = "<bos>",
+    add_generation_prompt: bool = True,
+    enable_thinking: bool = False,
+) -> str:
+    """Render DiffusionGemma text-only chat turns matching chat_template.jinja without jinja2."""
+    out: list[str] = [bos_token]
+    loop_messages = list(messages)
+    if enable_thinking or (
+        loop_messages and loop_messages[0].get("role") in ("system", "developer")
+    ):
+        out.append("<|turn>system\n")
+        if enable_thinking:
+            out.append("<|think|>\n")
+        if loop_messages and loop_messages[0].get("role") in ("system", "developer"):
+            out.append(
+                _render_message_content(
+                    loop_messages[0].get("content", ""), is_system=True, is_model=False
+                )
+            )
+            loop_messages = loop_messages[1:]
+        out.append("<turn|>\n")
+
+    prev_non_tool_role: str | None = None
+    for idx, message in enumerate(loop_messages):
+        raw_role = message.get("role")
+        if raw_role == "tool":
+            continue
+        role = "model" if raw_role == "assistant" else str(raw_role or "")
+        continue_same = role == "model" and prev_non_tool_role == "assistant"
+        if not continue_same:
+            out.append(f"<|turn>{role}\n")
+        out.append(
+            _render_message_content(
+                message.get("content", ""), is_system=False, is_model=(role == "model")
+            )
+        )
+        next_non_tool_role: str | None = None
+        for nxt in loop_messages[idx + 1 :]:
+            if nxt.get("role") != "tool":
+                next_non_tool_role = nxt.get("role")
+                break
+        if not (role == "model" and next_non_tool_role == "assistant"):
+            out.append("<turn|>\n")
+        prev_non_tool_role = str(raw_role) if raw_role is not None else None
+
+    if add_generation_prompt:
+        out.append("<|turn>model\n")
+    return "".join(out)
+
+
+def _extract_token_str(raw: Any, default: str) -> str:
+    if isinstance(raw, str) and raw:
+        return raw
+    if isinstance(raw, dict):
+        content = raw.get("content")
+        if isinstance(content, str) and content:
+            return content
+    return default
+
+
+class LiteTokenizer:
+    """Lightweight structured_server tokenizer adapter backed directly by Hugging Face ``tokenizers``."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        *,
+        bos_token: str = "<bos>",
+        eos_token: str = "<eos>",
+        chat_template: str | None = None,
+        jinja_template: Any | None = None,
+    ) -> None:
+        self._tok = tokenizer
+        self.bos_token = bos_token
+        self.eos_token = eos_token
+        self.chat_template = chat_template
+        self._jinja_template = jinja_template
+
+    @classmethod
+    def from_dir(cls, tok_path: str | Path, tokenizers_mod: Any | None = None) -> LiteTokenizer:
+        path = Path(tok_path)
+        if path.is_file():
+            tok_json = path
+            base_dir = path.parent
+        else:
+            tok_json = path / "tokenizer.json"
+            base_dir = path
+        if not tok_json.is_file():
+            raise FileNotFoundError(f"tokenizer.json not found at {tok_json}")
+
+        mod = importlib.import_module("tokenizers") if tokenizers_mod is None else tokenizers_mod
+        raw_tok = mod.Tokenizer.from_file(str(tok_json))
+
+        bos_token = "<bos>"
+        eos_token = "<eos>"
+        chat_template: str | None = None
+        cfg_path = base_dir / "tokenizer_config.json"
+        if cfg_path.is_file():
+            try:
+                cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                cfg = {}
+            if isinstance(cfg, dict):
+                bos_token = _extract_token_str(cfg.get("bos_token"), bos_token)
+                eos_token = _extract_token_str(cfg.get("eos_token"), eos_token)
+                raw_tpl = cfg.get("chat_template")
+                if isinstance(raw_tpl, str) and raw_tpl:
+                    chat_template = raw_tpl
+
+        if not chat_template:
+            jinja_path = base_dir / "chat_template.jinja"
+            if jinja_path.is_file():
+                chat_template = jinja_path.read_text(encoding="utf-8")
+
+        jinja_template = None
+        if chat_template:
+            try:
+                jinja_sandbox = importlib.import_module("jinja2.sandbox")
+                env = jinja_sandbox.ImmutableSandboxedEnvironment(
+                    trim_blocks=False, lstrip_blocks=False
+                )
+                jinja_template = env.from_string(chat_template)
+            except ImportError:
+                jinja_template = None
+
+        return cls(
+            raw_tok,
+            bos_token=bos_token,
+            eos_token=eos_token,
+            chat_template=chat_template,
+            jinja_template=jinja_template,
+        )
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._tok.get_vocab())
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        encoded = self._tok.encode(text, add_special_tokens=add_special_tokens)
+        ids = encoded.ids if hasattr(encoded, "ids") else encoded
+        return [int(t) for t in ids]
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        return str(self._tok.decode([int(t) for t in ids], skip_special_tokens=skip_special_tokens))
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        tokenize: bool = True,
+        add_generation_prompt: bool = True,
+        enable_thinking: bool = False,
+    ) -> list[int] | str:
+        if self._jinja_template is not None:
+            rendered = self._jinja_template.render(
+                messages=messages,
+                bos_token=self.bos_token,
+                eos_token=self.eos_token,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+                tools=None,
+            )
+        else:
+            rendered = render_gemma4_chat_prompt(
+                messages,
+                bos_token=self.bos_token,
+                add_generation_prompt=add_generation_prompt,
+                enable_thinking=enable_thinking,
+            )
+        if not tokenize:
+            return rendered
+        return self.encode(rendered, add_special_tokens=False)
+
+
+def resolve_tokenizer_path(model_path: str, tokenizer_arg: str) -> str:
+    """Resolve the tokenizer directory or HF repo from CLI args."""
+    if not tokenizer_arg:
+        bundled = Path(model_path) / "tokenizer"
+        return str(bundled) if (bundled / "tokenizer.json").is_file() else model_path
+    arg_path = Path(tokenizer_arg)
+    if (arg_path / "tokenizer" / "tokenizer.json").is_file() and not (
+        arg_path / "tokenizer.json"
+    ).is_file():
+        return str(arg_path / "tokenizer")
+    return tokenizer_arg
+
+
+def load_tokenizer(tok_path: str, backend: str | None = None) -> tuple[Any, str]:
+    """Load the DiffusionGemma tokenizer, preferring lightweight ``tokenizers`` when local.
+
+    Returns ``(tokenizer, backend_name)`` where ``backend_name`` is ``"tokenizers"`` or
+    ``"transformers"``.
+    """
+    resolved_backend = (
+        os.environ.get("TURBO_FIELDFARE_TOKENIZER_BACKEND", DEFAULT_TOKENIZER_BACKEND)
+        if backend is None
+        else backend
+    )
+    resolved_backend = resolved_backend.strip().lower() or DEFAULT_TOKENIZER_BACKEND
+    if resolved_backend not in VALID_TOKENIZER_BACKENDS:
+        raise ValueError(
+            f"tokenizer backend must be one of {list(VALID_TOKENIZER_BACKENDS)}, "
+            f"got {resolved_backend!r}"
+        )
+
+    path = Path(tok_path)
+    has_local_tokenizer_json = path.is_file() or (path / "tokenizer.json").is_file()
+
+    if resolved_backend in ("auto", "tokenizers") and has_local_tokenizer_json:
+        try:
+            tokenizers_mod = importlib.import_module("tokenizers")
+        except ImportError as exc:
+            if resolved_backend == "tokenizers":
+                raise RuntimeError(
+                    "tokenizer backend 'tokenizers' requested, but 'tokenizers' is not installed "
+                    "(install with: pip install tokenizers)"
+                ) from exc
+        else:
+            return LiteTokenizer.from_dir(tok_path, tokenizers_mod=tokenizers_mod), "tokenizers"
+    elif resolved_backend == "tokenizers":
+        raise RuntimeError(
+            f"tokenizer backend 'tokenizers' requires a local tokenizer.json under {tok_path!r}; "
+            "point --tokenizer at <model>/tokenizer or use --tokenizer-backend=auto|transformers"
+        )
+
+    try:
+        transformers_mod = importlib.import_module("transformers")
+    except ImportError as exc:
+        raise RuntimeError(
+            "No tokenizer backend installed. Install the lightweight 'tokenizers' wheel "
+            "(pip install tokenizers; recommended, avoids ~450 MiB transformers overhead) "
+            "or 'transformers', and set TURBO_FIELDFARE_PYTHON=/path/to/venv/bin/python."
+        ) from exc
+
+    tokenizer = transformers_mod.AutoTokenizer.from_pretrained(tok_path)
+    if not getattr(tokenizer, "chat_template", None):
+        jinja_path = Path(tok_path) / "chat_template.jinja"
+        if jinja_path.is_file():
+            tokenizer.chat_template = jinja_path.read_text(encoding="utf-8")
+    return tokenizer, "transformers"
 
 
 def recommend_expert_cache_slots(total_ram_bytes: int | None = None) -> int:
@@ -638,6 +913,7 @@ class TurboFieldfareEngine:
         top_k: int = 8,
         max_inflight: int | None = None,
         inflight_wait_s: float | None = None,
+        tokenizer_backend: str = "custom",
     ) -> None:
         self.ss = ss
         self.tokenizer = tokenizer
@@ -646,6 +922,7 @@ class TurboFieldfareEngine:
         self.slots = slots
         self.chunk_tokens = chunk_tokens
         self.top_k = top_k
+        self.tokenizer_backend = tokenizer_backend
         self.max_inflight = (
             _parse_int_env("MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
             if max_inflight is None
@@ -1006,6 +1283,7 @@ def make_handler(
                         "model": engine.model_id,
                         "slots": engine.slots,
                         "prefill_chunk_tokens": engine.chunk_tokens,
+                        "tokenizer_backend": engine.tokenizer_backend,
                         "ready": bool(engine.worker.ready),
                     },
                 )
@@ -1277,6 +1555,16 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Path or HF repo for DiffusionGemma tokenizer (defaults to <model>/tokenizer if present)",
     )
+    ap.add_argument(
+        "--tokenizer-backend",
+        default=None,
+        choices=list(VALID_TOKENIZER_BACKENDS),
+        help=(
+            "Tokenizer loader backend: auto (prefer lightweight 'tokenizers' for local "
+            "tokenizer.json, fall back to 'transformers'), tokenizers, or transformers "
+            "(default: TURBO_FIELDFARE_TOKENIZER_BACKEND or auto)"
+        ),
+    )
     ap.add_argument("--addr", default="127.0.0.1:8080", help="Listen host:port (default 127.0.0.1:8080)")
     ap.add_argument(
         "--expert-cache-slots",
@@ -1312,24 +1600,9 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(warn + "\n")
         sys.stderr.flush()
 
-    transformers_mod = importlib.import_module("transformers")
-    auto_tokenizer = transformers_mod.AutoTokenizer
-
-    tok_path = args.tokenizer
-    if not tok_path:
-        bundled = Path(args.model) / "tokenizer"
-        tok_path = str(bundled) if (bundled / "tokenizer.json").is_file() else args.model
-    elif (Path(tok_path) / "tokenizer" / "tokenizer.json").is_file() and not (
-        Path(tok_path) / "tokenizer.json"
-    ).is_file():
-        tok_path = str(Path(tok_path) / "tokenizer")
-
+    tok_path = resolve_tokenizer_path(args.model, args.tokenizer)
     ss = load_structured_server()
-    tokenizer = auto_tokenizer.from_pretrained(tok_path)
-    if not getattr(tokenizer, "chat_template", None):
-        jinja_path = Path(tok_path) / "chat_template.jinja"
-        if jinja_path.is_file():
-            tokenizer.chat_template = jinja_path.read_text(encoding="utf-8")
+    tokenizer, tokenizer_backend = load_tokenizer(tok_path, backend=args.tokenizer_backend)
     worker = TurboFieldfareWorker(
         probe_bin=args.probe_bin,
         model_dir=args.model,
@@ -1344,6 +1617,7 @@ def main(argv: list[str] | None = None) -> int:
         model_id=args.model_id,
         slots=slots,
         chunk_tokens=args.prefill_chunk_tokens,
+        tokenizer_backend=tokenizer_backend,
     )
 
     httpd = create_http_server(host, port, make_handler(engine))
@@ -1375,7 +1649,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sys.stderr.write(
         f"[turbo-fieldfare-http] listening on http://{format_display_host(host)}:{port} "
-        f"(model={args.model_id}, slots={slots})\n"
+        f"(model={args.model_id}, slots={slots}, tokenizer={tokenizer_backend})\n"
     )
     sys.stderr.flush()
     try:

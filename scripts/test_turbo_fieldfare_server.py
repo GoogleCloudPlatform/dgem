@@ -190,20 +190,21 @@ def _write_fake_probe(directory: str, body: str) -> str:
 
 
 class TestTurboFieldfareHelpers(unittest.TestCase):
-    def test_load_structured_server_does_not_leak_sys_modules_stubs(self) -> None:
+    def test_load_structured_server_never_imports_transformers_and_does_not_leak_stubs(self) -> None:
         real_import = tfs.importlib.import_module
         saved_pybase64 = sys.modules.pop("pybase64", None)
         saved_transformers = sys.modules.pop("transformers", None)
+        imported_names: list[str] = []
 
-        def _fake_import(name: str, package: str | None = None):
-            if name == "transformers":
-                raise ImportError("no transformers in test")
+        def _spy_import(name: str, package: str | None = None):
+            imported_names.append(name)
             return real_import(name, package)
 
         try:
-            with mock.patch.object(tfs.importlib, "import_module", side_effect=_fake_import):
+            with mock.patch.object(tfs.importlib, "import_module", side_effect=_spy_import):
                 loaded = tfs.load_structured_server()
             self.assertTrue(hasattr(loaded, "decide"))
+            self.assertNotIn("transformers", imported_names)
             self.assertNotIn("pybase64", sys.modules)
             self.assertNotIn("transformers", sys.modules)
         finally:
@@ -211,6 +212,202 @@ class TestTurboFieldfareHelpers(unittest.TestCase):
                 sys.modules["pybase64"] = saved_pybase64
             if saved_transformers is not None:
                 sys.modules["transformers"] = saved_transformers
+
+    def test_render_gemma4_chat_prompt_matches_diffusiongemma_template(self) -> None:
+        # document_first: single user message (no system turn)
+        doc_first = tfs.render_gemma4_chat_prompt(
+            [{"role": "user", "content": "  <user_text>\nhello\n</user_text>  "}],
+            bos_token="<bos>",
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        self.assertEqual(
+            doc_first,
+            "<bos><|turn>user\n<user_text>\nhello\n</user_text><turn|>\n<|turn>model\n",
+        )
+
+        # schema_first: system + user turns
+        schema_first = tfs.render_gemma4_chat_prompt(
+            [
+                {"role": "system", "content": "  Answer q1  "},
+                {"role": "user", "content": "  state text  "},
+            ],
+            bos_token="<bos>",
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        self.assertEqual(
+            schema_first,
+            "<bos><|turn>system\nAnswer q1<turn|>\n<|turn>user\nstate text<turn|>\n<|turn>model\n",
+        )
+
+        # developer role maps to system turn; enable_thinking injects <|think|>\n
+        dev_think = tfs.render_gemma4_chat_prompt(
+            [
+                {"role": "developer", "content": "Policy"},
+                {"role": "user", "content": "Check"},
+            ],
+            enable_thinking=True,
+        )
+        self.assertEqual(
+            dev_think,
+            "<bos><|turn>system\n<|think|>\nPolicy<turn|>\n<|turn>user\nCheck<turn|>\n<|turn>model\n",
+        )
+
+        # assistant turns strip thinking channel blocks and map role -> model
+        multi = tfs.render_gemma4_chat_prompt(
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "<|channel>thought\nsecret<channel|>Visible"},
+                {"role": "user", "content": "Next"},
+            ],
+            add_generation_prompt=False,
+        )
+        self.assertEqual(
+            multi,
+            "<bos><|turn>user\nHi<turn|>\n<|turn>model\nVisible<turn|>\n<|turn>user\nNext<turn|>\n",
+        )
+
+    def test_lite_tokenizer_and_load_tokenizer_backend_selection(self) -> None:
+        fake_delegate = _FakeTokenizer()
+
+        class _FakeEncoding:
+            def __init__(self, ids: list[int]) -> None:
+                self.ids = ids
+
+        class _FakeRustTokenizer:
+            def __init__(self, path: str) -> None:
+                self.loaded_path = path
+
+            @classmethod
+            def from_file(cls, path: str) -> "_FakeRustTokenizer":
+                return cls(path)
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> _FakeEncoding:
+                return _FakeEncoding(fake_delegate.encode(text, add_special_tokens=add_special_tokens))
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                return fake_delegate.decode(ids)
+
+            def get_vocab(self) -> dict[str, int]:
+                return fake_delegate.get_vocab()
+
+        fake_tokenizers_mod = types.ModuleType("tokenizers")
+        fake_tokenizers_mod.Tokenizer = _FakeRustTokenizer  # type: ignore[attr-defined]
+
+        transformers_calls: list[str] = []
+
+        class _FakeAutoTokenizer:
+            @staticmethod
+            def from_pretrained(path: str):
+                transformers_calls.append(path)
+                return _FakeTokenizer()
+
+        fake_transformers_mod = types.ModuleType("transformers")
+        fake_transformers_mod.AutoTokenizer = _FakeAutoTokenizer  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_dir = Path(tmpdir) / "tokenizer"
+            tok_dir.mkdir()
+            (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+            (tok_dir / "tokenizer_config.json").write_text(
+                json.dumps({"bos_token": {"content": "<bos>"}, "eos_token": "<eos>"}),
+                encoding="utf-8",
+            )
+
+            # resolve_tokenizer_path finds bundled <model>/tokenizer
+            self.assertEqual(tfs.resolve_tokenizer_path(tmpdir, ""), str(tok_dir))
+            self.assertEqual(tfs.resolve_tokenizer_path("/unused", tmpdir), str(tok_dir))
+
+            # auto prefers lightweight tokenizers when tokenizer.json exists (never calls transformers)
+            with mock.patch.dict(
+                sys.modules,
+                {"tokenizers": fake_tokenizers_mod, "transformers": fake_transformers_mod},
+            ):
+                tok, backend = tfs.load_tokenizer(str(tok_dir), backend="auto")
+            self.assertEqual(backend, "tokenizers")
+            self.assertIsInstance(tok, tfs.LiteTokenizer)
+            self.assertEqual(transformers_calls, [])
+
+            # Works end-to-end with structured_server.init_tokenizer and apply_chat_template
+            rendered = tok.apply_chat_template(
+                [{"role": "user", "content": "ping"}], tokenize=False, add_generation_prompt=True
+            )
+            self.assertEqual(rendered, "<bos><|turn>user\nping<turn|>\n<|turn>model\n")
+            ids = tok.apply_chat_template(
+                [{"role": "user", "content": "ping"}], tokenize=True, add_generation_prompt=True
+            )
+            self.assertEqual(ids, fake_delegate.encode(rendered, add_special_tokens=False))
+            self.assertEqual(tok.decode(ids), fake_delegate.decode(ids))
+            ss = tfs.load_structured_server()
+            ss.init_tokenizer(tok)
+            self.assertEqual(ss.THOUGHT_OPEN + ss.THOUGHT_CLOSE, ss.SCAFFOLD)
+
+            # Custom chat_template.jinja is honored when jinja2.sandbox is available
+            (tok_dir / "chat_template.jinja").write_text("CUSTOM:{{ messages[0]['content'] }}", encoding="utf-8")
+            fake_jinja_sandbox = types.ModuleType("jinja2.sandbox")
+
+            class _FakeEnv:
+                def __init__(self, **_kwargs: Any) -> None:
+                    pass
+
+                def from_string(self, template_str: str):
+                    class _FakeTemplate:
+                        def render(self, **ctx: Any) -> str:
+                            return f"CUSTOM:{ctx['messages'][0]['content']}"
+
+                    return _FakeTemplate()
+
+            fake_jinja_sandbox.ImmutableSandboxedEnvironment = _FakeEnv  # type: ignore[attr-defined]
+            with mock.patch.dict(
+                sys.modules,
+                {"tokenizers": fake_tokenizers_mod, "jinja2.sandbox": fake_jinja_sandbox},
+            ):
+                tok_jinja, _ = tfs.load_tokenizer(str(tok_dir), backend="tokenizers")
+            self.assertEqual(
+                tok_jinja.apply_chat_template([{"role": "user", "content": "ok"}], tokenize=False),
+                "CUSTOM:ok",
+            )
+
+            # Explicit backend="transformers" forces AutoTokenizer
+            with mock.patch.dict(
+                sys.modules,
+                {"tokenizers": fake_tokenizers_mod, "transformers": fake_transformers_mod},
+            ):
+                _tok_tf, backend_tf = tfs.load_tokenizer(str(tok_dir), backend="transformers")
+            self.assertEqual(backend_tf, "transformers")
+            self.assertEqual(transformers_calls, [str(tok_dir)])
+
+            # auto falls back to transformers when tokenizer.json is absent (e.g. HF repo ID)
+            with mock.patch.dict(
+                sys.modules,
+                {"tokenizers": fake_tokenizers_mod, "transformers": fake_transformers_mod},
+            ):
+                _tok_hf, backend_hf = tfs.load_tokenizer(
+                    "google/diffusiongemma-26B-A4B-it", backend="auto"
+                )
+            self.assertEqual(backend_hf, "transformers")
+
+            # Explicit backend="tokenizers" fails fast when tokenizer.json is missing
+            with self.assertRaises(RuntimeError):
+                tfs.load_tokenizer("google/diffusiongemma-26B-A4B-it", backend="tokenizers")
+
+            # Invalid backend name fails fast with ValueError
+            with self.assertRaises(ValueError):
+                tfs.load_tokenizer(str(tok_dir), backend="bogus")
+
+            # Missing both backends produces actionable error mentioning tokenizers
+            real_import = tfs.importlib.import_module
+
+            def _missing_both(name: str, package: str | None = None):
+                if name in ("tokenizers", "transformers"):
+                    raise ImportError(f"no {name}")
+                return real_import(name, package)
+
+            with mock.patch.object(tfs.importlib, "import_module", side_effect=_missing_both):
+                with self.assertRaises(RuntimeError) as err_ctx:
+                    tfs.load_tokenizer(str(tok_dir), backend="auto")
+            self.assertIn("pip install tokenizers", str(err_ctx.exception))
 
     def test_parse_addr_ipv4_ipv6_and_validation(self) -> None:
         self.assertEqual(tfs.parse_addr("127.0.0.1:8080"), ("127.0.0.1", 8080))
@@ -473,6 +670,7 @@ class TestTurboFieldfareServer(unittest.TestCase):
         code, health = self._req("GET", "/health")
         self.assertEqual(code, 200)
         self.assertEqual(health["engine"], "turbo-fieldfare")
+        self.assertEqual(health["tokenizer_backend"], "custom")
         self.assertFalse(health["ready"])
 
         self.worker.ready = True

@@ -61,7 +61,7 @@ The canonical 4-bit `.dgq` pack (`mmastrac/diffgemma-26b-a4b-it-q4`) keeps preci
 ### Prerequisites (`turbo-fieldfare`)
 * **macOS 26+** on Apple Silicon (Metal 4 support required).
 * **Xcode / Swift 6.2+** (`swift --version`).
-* **Python 3.10+** with `transformers` installed in an isolated virtual environment (set `TURBO_FIELDFARE_PYTHON=/path/to/venv/bin/python`), plus `mlx` / `mlx-lm` if converting BF16 weights locally.
+* **Python 3.10+** with the lightweight `tokenizers` wheel installed in an isolated virtual environment (`python3 -m venv .venv-tf && .venv-tf/bin/pip install tokenizers`, then set `TURBO_FIELDFARE_PYTHON=/path/to/.venv-tf/bin/python`). `scripts/turbo_fieldfare_server.py` automatically prefers `tokenizers` for local `.gturbo/tokenizer/tokenizer.json` packs (cutting adapter peak RSS by ~450 MiB vs. `transformers` and needing no `torch` or `transformers` at runtime), while still falling back to `transformers` if installed or when loading a remote Hugging Face repo ID (override with `TURBO_FIELDFARE_TOKENIZER_BACKEND=auto|tokenizers|transformers`). Only one-time local BF16-to-`.gturbo` repacking additionally needs `mlx`, `numpy`, `torch`, and `safetensors`.
 * **Disk space:** `~13.3 GiB` for the `.gturbo` pack, plus **`~50 GB` temporary disk space** if downloading the official BF16 checkpoint for local shard-by-shard conversion.
 
 ### Model Download, Shard-by-Shard Repack & Operational Lessons
