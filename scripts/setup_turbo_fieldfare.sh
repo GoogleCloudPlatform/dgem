@@ -37,11 +37,15 @@ fi
 echo "  ✓ Swift: $(swift --version | head -n 1)"
 
 PYTHON_BIN="${TURBO_FIELDFARE_PYTHON:-python3}"
-if ! "$PYTHON_BIN" -c "import transformers" >/dev/null 2>&1; then
-  echo "  ! Python ($PYTHON_BIN) does not have 'transformers' installed."
-  echo "    Install transformers into an isolated venv and set TURBO_FIELDFARE_PYTHON=/path/to/venv/bin/python"
+if "$PYTHON_BIN" -c "import tokenizers" >/dev/null 2>&1; then
+  echo "  ✓ Python tokenizer runtime: $PYTHON_BIN (tokenizers — lightweight)"
+elif "$PYTHON_BIN" -c "import transformers" >/dev/null 2>&1; then
+  echo "  ✓ Python tokenizer runtime: $PYTHON_BIN (transformers; tip: 'pip install tokenizers' lowers adapter RAM)"
 else
-  echo "  ✓ Python tokenizer runtime: $PYTHON_BIN"
+  echo "  ! Python ($PYTHON_BIN) does not have 'tokenizers' (or 'transformers') installed."
+  echo "    Install the lightweight 'tokenizers' wheel (~3 MB) into an isolated venv:"
+  echo "      python3 -m venv .venv-tf && .venv-tf/bin/pip install tokenizers"
+  echo "    Then set TURBO_FIELDFARE_PYTHON=\$PWD/.venv-tf/bin/python"
 fi
 
 TURBO_FIELDFARE_REPO="${TURBO_FIELDFARE_REPO:-https://github.com/ghchinoy/turbo-fieldfare.git}"
