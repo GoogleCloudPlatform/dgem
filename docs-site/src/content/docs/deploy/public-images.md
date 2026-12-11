@@ -161,7 +161,8 @@ cluster:
 On Cloud Run, prefer the lean image with weights staged in Cloud Storage: baked images are large, so fresh serverless
 instances spend minutes pulling them and cold starts are not faster. In air-gapped Kubernetes clusters, choose between
 baked OCI images (`WEIGHTS_SOURCE=baked`) or the lean serving image mounted to a `ReadOnlyMany` PVC
-(`WEIGHTS_SOURCE=pvc`, `MODEL=/mnt/weights`).
+(`WEIGHTS_SOURCE=pvc`, `MODEL=/mnt/weights`); see [Deploy on Kubernetes (air-gapped)](/dgem/deploy/kubernetes/) for the Kustomize
+overlays, zero-egress NetworkPolicies, and cluster smoke test.
 
 ---
 

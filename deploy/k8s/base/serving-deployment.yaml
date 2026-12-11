@@ -1,0 +1,131 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dgem-serving
+  namespace: dgem
+  labels:
+    app.kubernetes.io/name: dgem-serving
+    app.kubernetes.io/component: serving
+spec:
+  # Two TP=1 replicas provide high availability and match pdb.yaml (minAvailable: 1).
+  # Set to 1 on single-GPU development or bring-up clusters.
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Avoid requiring a spare GPU node during upgrades while keeping 1 replica serving.
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dgem-serving
+      app.kubernetes.io/component: serving
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dgem-serving
+        app.kubernetes.io/component: serving
+    spec:
+      serviceAccountName: dgem-serving
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      # Add imagePullSecrets if your private air-gapped registry requires auth:
+      # imagePullSecrets:
+      #   - name: registry-pull-secret
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: dgem-serving
+              app.kubernetes.io/component: serving
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dgem-serving
+          image: <REGISTRY>/dgem/dgemma-weights-nvfp4:<TAG>
+          imagePullPolicy: IfNotPresent
+          ports:
+            # Expose only the structured_server HTTP port; vLLM stays on 127.0.0.1:8000
+            # inside the pod so callers cannot bypass X-DGem-Key authentication.
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: dgem-serving-config
+          env:
+            - name: DGEM_SERVER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dgem-server-key
+                  key: DGEM_SERVER_KEY
+          resources:
+            requests:
+              cpu: "8"
+              memory: 64Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "16"
+              memory: 96Gi
+              nvidia.com/gpu: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+          # /ready returns 503 until live upstream vLLM answers /health (200);
+          # /health always returns 200 with warmup telemetry for liveness checks.
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: dshm
+              mountPath: /dev/shm
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Gi

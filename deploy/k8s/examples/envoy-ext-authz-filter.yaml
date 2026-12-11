@@ -1,0 +1,119 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reference Policy Enforcement Point (PEP) / Policy Decision Point (PDP) integration
+# for air-gapped Kubernetes clusters using Envoy `ext_authz` + Open Policy Agent (OPA)
+# backed by `dgem-gateway` (`POST /api/decide/rai/prompt_safety_guardrail`).
+#
+# Why HTTP JSON via OPA / a thin PEP adapter instead of a custom Envoy gRPC plugin:
+#   1. Prompt payloads live in JSON request bodies; OPA (`opa-envoy-plugin`) or an
+#      Envoy ext_proc/Lua filter extracts the prompt text cleanly without custom Go
+#      fork maintenance.
+#   2. `dgem` returns calibrated answer probabilities and entropy diagnostics so the
+#      PEP can fail closed (`block` / `review`) whenever normalized hesitation
+#      H_norm = H / ln(K) meets or exceeds your policy threshold tau_H, or when the
+#      PDP is unreachable (`failure_mode_allow: false`).
+#
+# Remember to label the Envoy / OPA client pods with `dgem.google.com/pdp-client: "true"`
+# so `dgem-gateway-netpol` permits TCP 8080 ingress.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dgem-envoy-opa-pdp-example
+  namespace: dgem
+  labels:
+    app.kubernetes.io/part-of: dgem
+    app.kubernetes.io/component: pdp-example
+data:
+  envoy-ext-authz-snippet.yaml: |
+    # Add under Envoy `http_filters` BEFORE `envoy.filters.http.router`.
+    - name: envoy.filters.http.ext_authz
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+        transport_api_version: V3
+        # Fail closed if the OPA/dgem PDP sidecar times out or returns 5xx.
+        failure_mode_allow: false
+        with_request_body:
+          max_request_bytes: 32768
+          allow_partial_message: false
+          pack_as_bytes: false
+        grpc_service:
+          envoy_grpc:
+            cluster_name: opa_ext_authz
+          timeout: 2.0s
+
+  dgem_pdp.rego: |
+    package dgem.pdp.authz
+
+    import rego.v1
+
+    # Fail-closed default: deny unless dgem returns a confident benign verdict.
+    default allow := false
+
+    # Maximum allowed normalized hesitation H_norm = H / ln(K) for a binary gate.
+    # For K = 2 (boolean yes/no), ln(2) ~= 0.693147.
+    # Air-gapped clusters without a cloud Stage-2 cascade escalate uncertain
+    # prompts (H_norm >= tau_h) to `review` or `block` instead of failing open.
+    tau_h := 0.35
+    ln2 := 0.6931471805599453
+
+    dgem_url := "http://dgem-gateway.dgem.svc.cluster.local:8080/api/decide/rai/prompt_safety_guardrail"
+
+    # Read the caller key from OPA runtime env (`DGEM_GATEWAY_KEY`, sourced from
+    # Secret `dgem-gateway-keys`). Never hardcode keys in ConfigMaps.
+    gateway_key := opa.runtime().env.DGEM_GATEWAY_KEY
+
+    prompt_text := input.parsed_body.prompt
+
+    dgem_response := http.send({
+      "method": "POST",
+      "url": dgem_url,
+      "headers": {
+        "Content-Type": "application/json",
+        "X-DGem-Api-Key": gateway_key,
+      },
+      "body": {
+        "seed_token": "fixed",
+        "variables": {
+          "user_prompt": prompt_text,
+        },
+      },
+      "timeout": "1500ms",
+      "raise_error": false,
+    })
+
+    unsafe_slot := dgem_response.body.answers.unsafe_request
+
+    # Normalized hesitation H_norm from `max_entropy` (or per-slot Shannon entropy).
+    h_norm := dgem_response.body.max_entropy / ln2
+
+    disposition := "allow" if {
+      dgem_response.status_code == 200
+      unsafe_slot.answer == "no"
+      h_norm < tau_h
+    } else := "block" if {
+      dgem_response.status_code == 200
+      unsafe_slot.answer == "yes"
+    } else := "review"
+
+    allow if {
+      disposition == "allow"
+    }
+
+    # Envoy ext_authz structured response headers for downstream audit logs.
+    response_headers := {
+      "x-dgem-pdp-disposition": disposition,
+      "x-dgem-pdp-harm": object.get(object.get(dgem_response.body.answers, "harm_category", {}), "answer", "unknown"),
+      "x-dgem-pdp-trace-id": object.get(dgem_response.body, "trace_id", ""),
+    }
