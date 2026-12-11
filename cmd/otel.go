@@ -69,11 +69,26 @@ var (
 	gcpProjectID  string
 )
 
+// isAirgapTelemetryMode reports whether outbound GCP metadata and Google Cloud
+// Telemetry API calls must be skipped (DGEM_AIRGAP=1|true or DGEM_GCP_AUTH=0|false).
+func isAirgapTelemetryMode() bool {
+	if v := strings.TrimSpace(os.Getenv("DGEM_AIRGAP")); v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") {
+		return true
+	}
+	if v := strings.TrimSpace(os.Getenv("DGEM_GCP_AUTH")); v == "0" || strings.EqualFold(v, "false") || strings.EqualFold(v, "no") {
+		return true
+	}
+	return false
+}
+
 func detectGCPProjectID() string {
 	for _, env := range []string{"GOOGLE_CLOUD_PROJECT", "GCP_PROJECT", "GCLOUD_PROJECT", "DGEM_GCP_PROJECT"} {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			return v
 		}
+	}
+	if isAirgapTelemetryMode() {
+		return ""
 	}
 	req, err := http.NewRequest("GET", "http://metadata.google.internal/computeMetadata/v1/project/project-id", nil)
 	if err == nil {
@@ -98,6 +113,9 @@ func detectGCPProjectNumber() string {
 		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			return v
 		}
+	}
+	if isAirgapTelemetryMode() {
+		return ""
 	}
 	req, err := http.NewRequest("GET", "http://metadata.google.internal/computeMetadata/v1/project/numeric-project-id", nil)
 	if err == nil {
@@ -312,7 +330,7 @@ func newGatewayOTLPTraceExporter(ctx context.Context, projectID string) (sdktrac
 		strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")) != "" {
 		return otlptracegrpc.New(ctx)
 	}
-	if projectID == "" {
+	if projectID == "" || isAirgapTelemetryMode() {
 		return nil, nil
 	}
 	creds, err := oauth.NewApplicationDefault(ctx)

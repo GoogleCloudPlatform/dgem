@@ -16,29 +16,147 @@
 set -euo pipefail
 
 MODEL="${MODEL:-/mnt/gcs/dgemma}"
+WEIGHTS_SOURCE="${WEIGHTS_SOURCE:-}"
+DGEM_AIRGAP="${DGEM_AIRGAP:-0}"
+DGEM_WEIGHTS_PRECISION="${DGEM_WEIGHTS_PRECISION:-}"
 CANVAS="${CANVAS:-128}"
 PORT="${AIP_HTTP_PORT:-${PORT:-8080}}"
 ENFORCE_EAGER="${ENFORCE_EAGER:-1}"
 # Vision tower on by default, as documented (#124); set DISABLE_MM=1 on an L4 with 32 GiB host RAM.
 DISABLE_MM="${DISABLE_MM:-0}"
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-}"
+DTYPE="${DTYPE:-}"
+TENSOR_PARALLEL_SIZE="${TENSOR_PARALLEL_SIZE:-1}"
 export VLLM_WORKER_MULTIPROC_METHOD="${VLLM_WORKER_MULTIPROC_METHOD:-fork}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 ROLE="${ROLE:-default}"
 TEMPERATURE="${TEMPERATURE:-1.0}"
 API_KEY="${API_KEY:-}"
+WARMUP_STATE_FILE="${DGEM_WARMUP_STATE_FILE:-/tmp/dgemma/warmup_state.json}"
+export DGEM_WARMUP_STATE_FILE="$WARMUP_STATE_FILE"
+DRY_RUN="${DGEM_ENTRYPOINT_DRY_RUN:-0}"
+
+is_truthy() {
+  case "${1:-}" in
+    1|true|TRUE|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Upstream vLLM diffusion_constrained requires TP=1 (scale horizontally via K8s replicas).
+if ! [[ "$TENSOR_PARALLEL_SIZE" =~ ^[0-9]+$ ]] || [ "$TENSOR_PARALLEL_SIZE" -lt 1 ]; then
+  echo "[init] ERROR: TENSOR_PARALLEL_SIZE must be a positive integer (got '${TENSOR_PARALLEL_SIZE}')." >&2
+  exit 1
+fi
+if [ "$TENSOR_PARALLEL_SIZE" -gt 1 ]; then
+  echo "[init] ERROR: TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE} is unsupported; vLLM diffusion_constrained requires TP=1. Scale horizontally with replicas instead." >&2
+  exit 1
+fi
+
+# Air-gap mode activates automatically for baked/PVC weight sources or when DGEM_AIRGAP / HF_HUB_OFFLINE is set.
+AIRGAP=0
+if is_truthy "$DGEM_AIRGAP" || is_truthy "${HF_HUB_OFFLINE:-0}" || [ "$WEIGHTS_SOURCE" = "baked" ] || [ "$WEIGHTS_SOURCE" = "pvc" ]; then
+  AIRGAP=1
+  export DGEM_AIRGAP=1
+  export HF_HUB_OFFLINE=1
+  export TRANSFORMERS_OFFLINE=1
+  export HF_DATASETS_OFFLINE=1
+  export HF_HUB_DISABLE_TELEMETRY=1
+  export VLLM_DO_NOT_TRACK=1
+  export DO_NOT_TRACK=1
+  export DGEM_IMAGE_URLS="${DGEM_IMAGE_URLS:-deny}"
+fi
+
+has_local_weights() {
+  local dir="$1"
+  [ -d "$dir" ] && [ -f "$dir/config.json" ] || return 1
+  local f
+  for f in "$dir"/*.safetensors "$dir"/*.bin; do
+    if [ -f "$f" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+read_weights_meta() {
+  local dir="$1"
+  python3 - "$dir" "${DGEM_WEIGHTS_PRECISION:-}" <<'PY' 2>/dev/null || echo "unknown 0.0"
+import json, os, sys
+d, prec = sys.argv[1], sys.argv[2].strip().lower()
+manifest = os.path.join(d, ".weights-manifest.json")
+gb = 0.0
+if os.path.isfile(manifest):
+    try:
+        m = json.load(open(manifest))
+        if not prec:
+            prec = str(m.get("precision") or "").strip().lower()
+        gb = float(m.get("total_gib") or 0.0)
+    except Exception:
+        pass
+if gb <= 0.0 and os.path.isdir(d):
+    total = 0
+    for fn in os.listdir(d):
+        p = os.path.join(d, fn)
+        if os.path.isfile(p) and (fn.endswith(".safetensors") or fn.endswith(".bin")):
+            total += os.path.getsize(p)
+    gb = round(total / (1024 ** 3), 2)
+print(f"{prec or 'unknown'} {gb}")
+PY
+}
 
 # 1. Resolve model weights
-if [ -d "/opt/dgemma/weights" ] && [ -f "/opt/dgemma/weights/config.json" ]; then
-  echo "[init] Using baked NVFP4 model weights at /opt/dgemma/weights (0.0s download)..."
+RESOLVED_SOURCE=""
+WEIGHTS_GIB="0.0"
+if [ "$WEIGHTS_SOURCE" = "pvc" ]; then
+  if ! has_local_weights "$MODEL"; then
+    echo "[init] ERROR: WEIGHTS_SOURCE=pvc requires a mounted checkpoint (config.json + *.safetensors) at MODEL=${MODEL}; refusing outbound download." >&2
+    exit 1
+  fi
+  RESOLVED_SOURCE="pvc"
+  read -r DGEM_WEIGHTS_PRECISION WEIGHTS_GIB <<< "$(read_weights_meta "$MODEL")"
+  echo "[init] Using air-gapped PVC model weights (${DGEM_WEIGHTS_PRECISION}, ${WEIGHTS_GIB} GiB) at $MODEL (0.0s download)..."
+elif [ "$WEIGHTS_SOURCE" = "baked" ]; then
+  BAKED_DIR="/opt/dgemma/weights"
+  if [ "$MODEL" != "/mnt/gcs/dgemma" ] && [ -n "$MODEL" ] && has_local_weights "$MODEL"; then
+    BAKED_DIR="$MODEL"
+  fi
+  if ! has_local_weights "$BAKED_DIR"; then
+    echo "[init] ERROR: WEIGHTS_SOURCE=baked requires baked checkpoint files (config.json + *.safetensors) at ${BAKED_DIR}; refusing outbound download." >&2
+    exit 1
+  fi
+  MODEL="$BAKED_DIR"
+  RESOLVED_SOURCE="baked"
+  read -r DGEM_WEIGHTS_PRECISION WEIGHTS_GIB <<< "$(read_weights_meta "$MODEL")"
+  echo "[init] Using baked ${DGEM_WEIGHTS_PRECISION} model weights (${WEIGHTS_GIB} GiB) at $MODEL (0.0s download)..."
+elif [ -d "/opt/dgemma/weights" ] && [ -f "/opt/dgemma/weights/config.json" ]; then
+  if [ "$AIRGAP" = "1" ] && ! has_local_weights "/opt/dgemma/weights"; then
+    echo "[init] ERROR: baked directory /opt/dgemma/weights is missing weight shards (*.safetensors) in air-gapped mode." >&2
+    exit 1
+  fi
   MODEL="/opt/dgemma/weights"
+  RESOLVED_SOURCE="baked"
+  read -r DGEM_WEIGHTS_PRECISION WEIGHTS_GIB <<< "$(read_weights_meta "$MODEL")"
+  echo "[init] Using baked ${DGEM_WEIGHTS_PRECISION} model weights (${WEIGHTS_GIB} GiB) at /opt/dgemma/weights (0.0s download)..."
 elif [ -d "$MODEL" ] && [ -f "$MODEL/config.json" ]; then
-  echo "[init] Using mounted model weights at $MODEL..."
+  if [ "$AIRGAP" = "1" ] && ! has_local_weights "$MODEL"; then
+    echo "[init] ERROR: mounted directory ${MODEL} is missing weight shards (*.safetensors) in air-gapped mode." >&2
+    exit 1
+  fi
+  RESOLVED_SOURCE="mounted"
+  read -r DGEM_WEIGHTS_PRECISION WEIGHTS_GIB <<< "$(read_weights_meta "$MODEL")"
+  echo "[init] Using mounted ${DGEM_WEIGHTS_PRECISION} model weights (${WEIGHTS_GIB} GiB) at $MODEL..."
+elif [ "$AIRGAP" = "1" ]; then
+  echo "[init] ERROR: air-gapped mode (DGEM_AIRGAP=1 / HF_HUB_OFFLINE=1) requires local weights (config.json + *.safetensors) at MODEL=${MODEL} or /opt/dgemma/weights; refusing outbound GCS/Hugging Face download." >&2
+  exit 1
 elif [ -n "${DGEM_WEIGHTS_URI:-}" ] || [ -n "${AIP_STORAGE_URI:-}" ]; then
+  RESOLVED_SOURCE="gcs"
   export GCS_URI="${DGEM_WEIGHTS_URI:-${AIP_STORAGE_URI}}"
   echo "[init] Staging weights from GCS: $GCS_URI to /tmp/dgemma..."
-  mkdir -p /tmp/dgemma
-  python3 -c '
+  if [ "$DRY_RUN" != "1" ]; then
+    mkdir -p /tmp/dgemma
+    python3 -c '
 import json, os, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 uri = os.environ["GCS_URI"].rstrip("/")
@@ -76,7 +194,7 @@ with ThreadPoolExecutor(max_workers=16) as ex:
 with open("/tmp/dgemma/.gcs_manifest.json", "w") as mf:
     json.dump({"bucket": bucket, "prefix": prefix, "files": manifest}, mf)
 '
-  cat << 'EOF' > /tmp/sitecustomize.py
+    cat << 'EOF' > /tmp/sitecustomize.py
 import os, time
 try:
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
@@ -86,17 +204,17 @@ try:
             print("[init] EngineCore reached DefaultModelLoader.load_weights; waiting for /tmp/dgemma/.ready...", flush=True)
             while not os.path.exists("/tmp/dgemma/.ready"):
                 time.sleep(0.2)
-            print("[init] /tmp/dgemma/.ready confirmed! Loading 17.53 GiB weights via zero-copy mmap...", flush=True)
+            print("[init] /tmp/dgemma/.ready confirmed! Loading weights via zero-copy mmap...", flush=True)
         return _orig_load_weights(self, model, model_config)
     DefaultModelLoader.load_weights = _waiting_load_weights
 except Exception:
     pass
 EOF
-  export PYTHONPATH="/tmp:${PYTHONPATH:-}"
-  export COPY_TO_SHM=1
-  (
-    set -e
-    python3 -c '
+    export PYTHONPATH="/tmp:${PYTHONPATH:-}"
+    export COPY_TO_SHM=1
+    (
+      set -e
+      python3 -c '
 import json, os, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 req = urllib.request.Request(
@@ -139,36 +257,130 @@ with ThreadPoolExecutor(max_workers=64) as ex:
         fut.result()
 print(f"[init] Vertex AI 64-stream GCS HTTPS staging completed in {time.time()-t0:.2f}s", flush=True)
 '
-    touch /tmp/dgemma/.ready
-  ) &
+      touch /tmp/dgemma/.ready
+    ) &
+  fi
   MODEL="/tmp/dgemma"
 else
-  # Default: Download public weights from Hugging Face
+  # Default (non-airgap): Download public weights from Hugging Face
+  RESOLVED_SOURCE="hf"
   MODEL_HF="${MODEL_HF:-nvidia/diffusiongemma-26B-A4B-it-NVFP4}"
   LOCAL_WEIGHTS="/tmp/dgemma"
-  if [ -d "$LOCAL_WEIGHTS" ] && [ -f "$LOCAL_WEIGHTS/config.json" ]; then
-    echo "[init] Using pre-downloaded weights at $LOCAL_WEIGHTS..."
-  else
-    echo "[init] Downloading public model weights from Hugging Face: $MODEL_HF..."
-    mkdir -p "$LOCAL_WEIGHTS"
-    python3 -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='$MODEL_HF', local_dir='$LOCAL_WEIGHTS')"
+  if [ "$DRY_RUN" != "1" ]; then
+    if [ -d "$LOCAL_WEIGHTS" ] && [ -f "$LOCAL_WEIGHTS/config.json" ]; then
+      echo "[init] Using pre-downloaded weights at $LOCAL_WEIGHTS..."
+    else
+      echo "[init] Downloading public model weights from Hugging Face: $MODEL_HF..."
+      mkdir -p "$LOCAL_WEIGHTS"
+      python3 -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='$MODEL_HF', local_dir='$LOCAL_WEIGHTS')"
+    fi
   fi
   MODEL="$LOCAL_WEIGHTS"
 fi
 
+SS_PORT="$PORT"
+if [ "${ROLE:-default}" = "decision-index" ]; then
+  SS_PORT=8081
+fi
+
+VLLM_EXTRA_ARGS=()
+if [ "$ENFORCE_EAGER" = "1" ]; then
+  export TORCH_COMPILE_DISABLE="${TORCH_COMPILE_DISABLE:-1}"
+  VLLM_EXTRA_ARGS+=(--enforce-eager --kernel-config '{"enable_flashinfer_autotune":false,"enable_cutedsl_warmup":false,"enable_jit_warmup":false}')
+fi
+
+if [ "$DISABLE_MM" = "1" ]; then
+  VLLM_EXTRA_ARGS+=(--language-model-only --skip-mm-profiling --limit-mm-per-prompt '{"image":0,"video":0}')
+fi
+
+if [ -n "$KV_CACHE_DTYPE" ]; then
+  VLLM_EXTRA_ARGS+=(--kv-cache-dtype "$KV_CACHE_DTYPE")
+fi
+
+if [ -n "$DTYPE" ]; then
+  VLLM_EXTRA_ARGS+=(--dtype "$DTYPE")
+fi
+
+if [ -n "$EXTRA_ARGS" ]; then
+  # shellcheck disable=SC2206
+  VLLM_EXTRA_ARGS+=($EXTRA_ARGS)
+fi
+
+WILL_STAGE_SHM=0
+if [ "$AIRGAP" != "1" ] && [ "${COPY_TO_SHM:-0}" = "1" ] && [ "$MODEL" != "/opt/dgemma/weights" ] && [ -d "/mnt/gcs/dgemma" ] && [ -f "/mnt/gcs/dgemma/config.json" ]; then
+  WILL_STAGE_SHM=1
+fi
+if [ "$WILL_STAGE_SHM" != "1" ] && ! { [ "${COPY_TO_SHM:-0}" = "1" ] && [ "$MODEL" = "/tmp/dgemma" ]; }; then
+  VLLM_EXTRA_ARGS+=(--safetensors-load-strategy prefetch)
+fi
+
+VLLM_CMD=(
+  vllm serve "$MODEL"
+  --host 127.0.0.1
+  --port 8000
+  --served-model-name dgemma
+  --trust-remote-code
+  --max-num-seqs "${MAX_SEQS:-32}"
+  --max-model-len "${MAX_MODEL_LEN:-4096}"
+  --attention-backend "${ATTN:-TRITON_ATTN}"
+  --gpu-memory-utilization "${GPU_UTIL:-0.40}"
+  --kv-cache-memory "$(( ${KV_CACHE_GB:-2} * 1073741824 ))"
+  --max-logprobs 32
+  --enable-prefix-caching
+  --diffusion-config "{\"canvas_length\": ${CANVAS}}"
+  --override-generation-config '{"max_new_tokens": null}'
+  --async-scheduling
+  ${VLLM_EXTRA_ARGS[@]+"${VLLM_EXTRA_ARGS[@]}"}
+)
+
+if [ "$DRY_RUN" = "1" ]; then
+  python3 - "$MODEL" "$RESOLVED_SOURCE" "$AIRGAP" "${DGEM_WEIGHTS_PRECISION:-unknown}" "$WEIGHTS_GIB" "$ROLE" "$PORT" "$SS_PORT" "$ENFORCE_EAGER" "$DISABLE_MM" "$KV_CACHE_DTYPE" "$DTYPE" "${VLLM_CMD[@]}" <<'PYDRY'
+import json, os, sys
+(
+    model, src, airgap, prec, gib, role, port, ss_port,
+    eager, disable_mm, kv_dtype, dtype, *cmd
+) = sys.argv[1:]
+print(json.dumps({
+    "model": model,
+    "weights_source": src,
+    "airgap": airgap == "1",
+    "precision": prec,
+    "weights_gib": float(gib),
+    "role": role,
+    "port": int(port),
+    "ss_port": int(ss_port),
+    "enforce_eager": eager == "1",
+    "disable_mm": disable_mm == "1",
+    "kv_cache_dtype": kv_dtype,
+    "dtype": dtype,
+    "env": {
+        "DGEM_AIRGAP": os.environ.get("DGEM_AIRGAP", ""),
+        "HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", ""),
+        "TRANSFORMERS_OFFLINE": os.environ.get("TRANSFORMERS_OFFLINE", ""),
+        "HF_DATASETS_OFFLINE": os.environ.get("HF_DATASETS_OFFLINE", ""),
+        "VLLM_DO_NOT_TRACK": os.environ.get("VLLM_DO_NOT_TRACK", ""),
+        "DGEM_IMAGE_URLS": os.environ.get("DGEM_IMAGE_URLS", ""),
+    },
+    "vllm_cmd": cmd,
+}, indent=2))
+PYDRY
+  exit 0
+fi
+
 mkdir -p /root/.cache/flashinfer /root/.triton /root/.cache/vllm
 
-# If JIT cache archive exists in GCS, unpack it to eliminate runtime JIT compile overhead
-JIT_CACHE_ARCHIVE="/mnt/gcs/jit-cache/jit-cache.tar.gz"
+# If JIT cache archive exists locally or in GCS mount, unpack it to reduce runtime JIT compile overhead.
+JIT_CACHE_ARCHIVE="${JIT_CACHE_ARCHIVE:-/mnt/gcs/jit-cache/jit-cache.tar.gz}"
 if [ -f "$JIT_CACHE_ARCHIVE" ]; then
   tar -xzf "$JIT_CACHE_ARCHIVE" -C /root/ || true
 fi
 
-# Record container boot and warmup stage telemetry in /tmp/dgemma/warmup_state.json
-mkdir -p /tmp/dgemma
+# Record container boot and warmup stage telemetry in WARMUP_STATE_FILE
+mkdir -p "$(dirname "$WARMUP_STATE_FILE")"
 export BOOT_TS="$(date +%s.%N)"
 DETECTED_PROJECT="${GCP_PROJECT:-}"
-if [ -z "$DETECTED_PROJECT" ]; then
+# Never query the GCP metadata server in air-gapped mode (avoids outbound DNS/HTTP timeouts).
+if [ "$AIRGAP" != "1" ] && [ -z "$DETECTED_PROJECT" ]; then
   DETECTED_PROJECT=$(python3 -c '
 import urllib.request
 try:
@@ -178,17 +390,20 @@ except Exception:
     print("")
 ' 2>/dev/null || true)
 fi
-export GCS_BUCKET="${GCS_BUCKET:-dgem-weights-${DETECTED_PROJECT}}"
-printf '{"phase":"mounting_gcs","boot_ts":%s,"bytes_staged_gb":0.0}\n' "$BOOT_TS" > /tmp/dgemma/warmup_state.json
+if [ -n "$DETECTED_PROJECT" ] || [ -n "${GCS_BUCKET:-}" ]; then
+  export GCS_BUCKET="${GCS_BUCKET:-dgem-weights-${DETECTED_PROJECT}}"
+fi
+printf '{"phase":"mounting_gcs","boot_ts":%s,"bytes_staged_gb":0.0,"airgap":%s,"weights_source":"%s","precision":"%s"}\n' \
+  "$BOOT_TS" "$([ "$AIRGAP" = "1" ] && echo true || echo false)" "$RESOLVED_SOURCE" "${DGEM_WEIGHTS_PRECISION:-unknown}" > "$WARMUP_STATE_FILE"
 
-# On large-memory instances (e.g. RTX Pro 6000 with 80GB RAM), stage weights into /tmp/dgemma via 64-stream Direct GCS HTTPS Range API overlapped with vLLM initialization
-# Skip when weights are baked into the image (dgem-weights): staging would copy 17.53 GiB from Cloud Storage
-# anyway and switch MODEL to /tmp/dgemma, ignoring the baked copy.
-if [ "${COPY_TO_SHM:-0}" = "1" ] && [ "$MODEL" != "/opt/dgemma/weights" ] && [ -d "/mnt/gcs/dgemma" ] && [ -f "/mnt/gcs/dgemma/config.json" ]; then
+# On large-memory GCP instances (e.g. RTX Pro 6000 with 80GB RAM), stage weights into /tmp/dgemma via
+# 64-stream Direct GCS HTTPS Range API overlapped with vLLM initialization.
+# Skipped when air-gapped or when weights are baked into the image.
+if [ "$WILL_STAGE_SHM" = "1" ]; then
   echo "[init] Overlapping 64-stream GCS HTTPS Range staging (/tmp/dgemma) with vLLM + CUDA initialization..."
   STAGE_START_TS="$(date +%s.%N)"
   export STAGE_START_TS
-  printf '{"phase":"staging_tmpfs","boot_ts":%s,"stage_start_ts":%s,"bytes_staged_gb":0.0}\n' "$BOOT_TS" "$STAGE_START_TS" > /tmp/dgemma/warmup_state.json
+  printf '{"phase":"staging_tmpfs","boot_ts":%s,"stage_start_ts":%s,"bytes_staged_gb":0.0,"airgap":false,"weights_source":"gcs"}\n' "$BOOT_TS" "$STAGE_START_TS" > "$WARMUP_STATE_FILE"
   find /mnt/gcs/dgemma -maxdepth 1 -type f ! -name "*.safetensors" | xargs -I {} cp -f {} /tmp/dgemma/
 
   # Pre-copy first 4 MB (containing the complete safetensors JSON header) and truncate to exact size synchronously (<0.2s)
@@ -216,7 +431,7 @@ try:
             print("[init] EngineCore reached DefaultModelLoader.load_weights; waiting for /tmp/dgemma/.ready...", flush=True)
             while not os.path.exists("/tmp/dgemma/.ready"):
                 time.sleep(0.2)
-            print("[init] /tmp/dgemma/.ready confirmed! Loading 17.53 GiB weights via zero-copy mmap...", flush=True)
+            print("[init] /tmp/dgemma/.ready confirmed! Loading weights via zero-copy mmap...", flush=True)
         return _orig_load_weights(self, model, model_config)
     DefaultModelLoader.load_weights = _waiting_load_weights
 except Exception:
@@ -302,18 +517,15 @@ dt = time.time() - t0
 print(f"[init] 64-stream GCS HTTPS range copy of {round(staged/(1024**3),2)} GiB to /tmp/dgemma completed in {dt:.2f}s", flush=True)
 '
     STAGE_END_TS="$(date +%s.%N)"
-    printf '{"phase":"loading_vllm_siglip","boot_ts":%s,"stage_start_ts":%s,"stage_end_ts":%s,"bytes_staged_gb":17.53}\n' "$BOOT_TS" "$STAGE_START_TS" "$STAGE_END_TS" > /tmp/dgemma/warmup_state.json
+    printf '{"phase":"loading_vllm_siglip","boot_ts":%s,"stage_start_ts":%s,"stage_end_ts":%s,"bytes_staged_gb":17.53}\n' "$BOOT_TS" "$STAGE_START_TS" "$STAGE_END_TS" > "$WARMUP_STATE_FILE"
     touch /tmp/dgemma/.ready
     echo "[init] Safetensors copy to /tmp/dgemma complete (stage_end_ts=$STAGE_END_TS)"
   ) &
   MODEL="/tmp/dgemma"
+  VLLM_CMD[2]="$MODEL"
 else
-  printf '{"phase":"loading_vllm_siglip","boot_ts":%s,"stage_start_ts":%s,"stage_end_ts":%s,"bytes_staged_gb":17.53}\n' "$BOOT_TS" "$BOOT_TS" "$BOOT_TS" > /tmp/dgemma/warmup_state.json
-fi
-
-SS_PORT="$PORT"
-if [ "${ROLE:-default}" = "decision-index" ]; then
-  SS_PORT=8081
+  printf '{"phase":"loading_vllm_siglip","boot_ts":%s,"stage_start_ts":%s,"stage_end_ts":%s,"bytes_staged_gb":%s,"airgap":%s,"weights_source":"%s","precision":"%s"}\n' \
+    "$BOOT_TS" "$BOOT_TS" "$BOOT_TS" "${WEIGHTS_GIB:-0.0}" "$([ "$AIRGAP" = "1" ] && echo true || echo false)" "$RESOLVED_SOURCE" "${DGEM_WEIGHTS_PRECISION:-unknown}" > "$WARMUP_STATE_FILE"
 fi
 
 echo "[init] Starting structured_server proxy on port $SS_PORT (upstream: http://127.0.0.1:8000)..."
@@ -335,38 +547,27 @@ if [ "${ROLE:-default}" = "decision-index" ]; then
     --api-key "${API_KEY:-}" &
 fi
 
-VLLM_EXTRA_ARGS=()
-if [ "$ENFORCE_EAGER" = "1" ]; then
-  export TORCH_COMPILE_DISABLE="${TORCH_COMPILE_DISABLE:-1}"
-  VLLM_EXTRA_ARGS+=(--enforce-eager --kernel-config '{"enable_flashinfer_autotune":false,"enable_cutedsl_warmup":false,"enable_jit_warmup":false}')
-fi
-
-if [ "$DISABLE_MM" = "1" ]; then
-  VLLM_EXTRA_ARGS+=(--language-model-only --skip-mm-profiling --limit-mm-per-prompt '{"image":0,"video":0}')
-fi
-
-if [ -n "$EXTRA_ARGS" ]; then
-  VLLM_EXTRA_ARGS+=($EXTRA_ARGS)
-fi
-
 if [ "${COPY_TO_SHM:-0}" = "1" ] && [ "$MODEL" = "/tmp/dgemma" ]; then
-  # Note: vLLM starts immediately and overlaps its ~65s Python/Torch/CUDA/NCCL init with /tmp/dgemma staging via /tmp/sitecustomize.py!
-  # Reclaim 17.53 GiB tmpfs RAM as soon as vLLM moves weights to GPU VRAM
+  # Reclaim tmpfs RAM as soon as vLLM moves weights to GPU VRAM
   (
     while ! python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=1)' >/dev/null 2>&1; do
       sleep 2
     done
     rm -f /tmp/dgemma/*.safetensors
     # Merge (not overwrite): the self-warmup runs concurrently and records "warmed" in the same file.
-    python3 -c 'import json; p="/tmp/dgemma/warmup_state.json"
-try: st = json.load(open(p))
-except Exception: st = {}
-st.update({"phase": "ready", "bytes_staged_gb": 17.53, "vllm_ready": True}); json.dump(st, open(p + ".tmp", "w"))
-import os; os.replace(p + ".tmp", p)' || true
-    echo "[init] Reclaimed 17.53 GiB /tmp/dgemma RAM after vLLM GPU initialization."
+    python3 - "$WARMUP_STATE_FILE" <<'PYRECLAIM' || true
+import json, os, sys
+p = sys.argv[1]
+try:
+    st = json.load(open(p))
+except Exception:
+    st = {}
+st.update({"phase": "ready", "bytes_staged_gb": 17.53, "vllm_ready": True})
+json.dump(st, open(p + ".tmp", "w"))
+os.replace(p + ".tmp", p)
+PYRECLAIM
+    echo "[init] Reclaimed /tmp/dgemma RAM after vLLM GPU initialization."
   ) &
-else
-  VLLM_EXTRA_ARGS+=(--safetensors-load-strategy prefetch)
 fi
 
 # Self-warmup: once vLLM answers /health, send samples=1, samples=4 and (with SigLIP enabled) one image
@@ -421,7 +622,7 @@ import json, os, sys, time
 p = os.environ.get("DGEM_WARMUP_STATE_FILE", "/tmp/dgemma/warmup_state.json")
 try: st = json.load(open(p))
 except Exception: st = {}
-st.update({"warmed": sys.argv[2] == "1", "warmup_s": round(time.time() - float(sys.argv[1]), 1)})
+st.update({"phase": "ready", "vllm_ready": True, "warmed": sys.argv[2] == "1", "warmup_s": round(time.time() - float(sys.argv[1]), 1)})
 json.dump(st, open(p + ".tmp", "w"))
 os.replace(p + ".tmp", p)
 PYSTATE
@@ -433,20 +634,5 @@ PYSTATE
   ) &
 fi
 
-echo "[init] Launching vLLM engine core on port 8000 (overlapped with /tmp/dgemma staging)..."
-exec vllm serve "$MODEL" \
-  --host 127.0.0.1 \
-  --port 8000 \
-  --served-model-name dgemma \
-  --trust-remote-code \
-  --max-num-seqs "${MAX_SEQS:-32}" \
-  --max-model-len "${MAX_MODEL_LEN:-4096}" \
-  --attention-backend "${ATTN:-TRITON_ATTN}" \
-  --gpu-memory-utilization "${GPU_UTIL:-0.40}" \
-  --kv-cache-memory "$(( ${KV_CACHE_GB:-2} * 1073741824 ))" \
-  --max-logprobs 32 \
-  --enable-prefix-caching \
-  --diffusion-config "{\"canvas_length\": ${CANVAS}}" \
-  --override-generation-config '{"max_new_tokens": null}' \
-  --async-scheduling \
-  "${VLLM_EXTRA_ARGS[@]}"
+echo "[init] Launching vLLM engine core on port 8000 (source=${RESOLVED_SOURCE}, precision=${DGEM_WEIGHTS_PRECISION:-unknown}, airgap=${AIRGAP})..."
+exec "${VLLM_CMD[@]}"

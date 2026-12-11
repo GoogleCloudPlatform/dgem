@@ -126,6 +126,43 @@ func TestNewGatewayOTLPTraceExporter(t *testing.T) {
 		}
 	})
 
+	t.Run("airgap skips Google Cloud Telemetry API even when projectID is set", func(t *testing.T) {
+		t.Setenv("DGEM_AIRGAP", "1")
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+		exp, err := newGatewayOTLPTraceExporter(context.Background(), "example-project")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if exp != nil {
+			_ = exp.Shutdown(context.Background())
+			t.Fatalf("expected nil exporter in airgap mode without explicit OTLP endpoint, got %T", exp)
+		}
+	})
+
+	t.Run("DGEM_GCP_AUTH=0 skips Google Cloud Telemetry API but allows in-cluster OTLP", func(t *testing.T) {
+		t.Setenv("DGEM_GCP_AUTH", "0")
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+		exp, err := newGatewayOTLPTraceExporter(context.Background(), "example-project")
+		if err != nil || exp != nil {
+			if exp != nil {
+				_ = exp.Shutdown(context.Background())
+			}
+			t.Fatalf("expected (nil, nil) with DGEM_GCP_AUTH=0, got (%T, %v)", exp, err)
+		}
+
+		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317")
+		t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "true")
+		exp, err = newGatewayOTLPTraceExporter(context.Background(), "example-project")
+		if err != nil || exp == nil {
+			t.Fatalf("expected in-cluster OTLP exporter to still work in airgap mode, got (%T, %v)", exp, err)
+		}
+		if err := exp.Shutdown(context.Background()); err != nil {
+			t.Fatalf("exporter shutdown error: %v", err)
+		}
+	})
+
 	t.Run("custom OTLP endpoint honors env vars", func(t *testing.T) {
 		t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:4317")
 		t.Setenv("OTEL_EXPORTER_OTLP_INSECURE", "true")
