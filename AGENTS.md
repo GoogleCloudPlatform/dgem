@@ -46,7 +46,9 @@ After changing `studio/src/*`: `npm --prefix studio run build && go build -o bin
   `dgem.gateway.auth_token`, `dgem.gpu.proxy_forward`, `dgem.gateway.write_response`), shares the pooled
   `proxyHTTPClient` transport (never allocating per-request `http.Client`s), and keeps `inspectVertexEndpointState`
   refreshes non-blocking within its stale-while-revalidate grace window (probing fast data-plane `{"health": true}` on
-  `:rawPredict` before falling back to `endpoints.get`).
+  `:rawPredict` before falling back to `endpoints.get`). When verifying a gateway revision with Cloud Trace OTLP
+  export enabled, confirm the gateway service account holds `roles/telemetry.tracesWriter` and check revision logs for
+  zero OTLP exporter errors before shifting traffic.
 - **Gateway callers and logs.** `callerAuthHandler` (`cmd/caller_auth.go`) is the only source of the caller identity
   (`dgem.user`); identity headers sent by clients are discarded. Gateway logs carry status, reason, caller and request
   shape, never request content: content goes only to the opt-in, time-limited body log (`cmd/body_log.go`), with
@@ -96,7 +98,10 @@ After changing `studio/src/*`: `npm --prefix studio run build && go build -o bin
   `{"ready": true}`, `503` until live upstream `/health` answers `200`), HTTP/1.1 keep-alive with listen backlog 256,
   `MAX_INFLIGHT`, `DEFAULT_SAMPLES`, `DEFAULT_LAYOUT` (default `document_first`), `DEFAULT_ISOLATE` (default `auto`),
   the `/predict` / `/rawPredict` aliases, the `X-DGem-Key` check, model-server 4xx answered as 422 (400 on the chat
-  route), the audio/video refusal (400), and `DGEM_IMAGE_URLS` (default `deny`).
+  route), the audio/video refusal (400), and `DGEM_IMAGE_URLS` (default `deny`). Note that `/v1/chat/completions`
+  parses user message content with `json.loads()`; any single-pass `pkg/decisionindex` formatting path targeting it
+  must emit valid JSON (never raw plain text), and gateway smoke checks should exercise both single-pass and
+  multi-pass `/v1/systemone` alongside `/api/decide` and `/mcp`.
 - **Service key.** With `DGEM_SERVER_KEY` set (comma-separated to rotate), the serving image refuses every `POST`
   without a matching `X-DGem-Key` header; `GET /health` and `GET /ready` stay open. Callers send the first entry of their own
   `DGEM_SERVER_KEY`: `pkg/client`, the gateway proxy in `cmd/serve.go` (which never forwards a caller's header),
