@@ -135,6 +135,8 @@ func TestSecOpsAndRAITemplatesRenderValidJSON(t *testing.T) {
 		"secops_rag_quarantine.json.tmpl",
 		"secops_iam_change_audit.json.tmpl",
 		"rai/prompt_safety_guardrail.json.tmpl",
+		"rai/pdp_ingress_guard.json.tmpl",
+		"rai/pdp_indirect_rag_guard.json.tmpl",
 		"rai/response_safety_grader.json.tmpl",
 		"rai/custom_content_policy.json.tmpl",
 		"rai/unbiased_context_qa.json.tmpl",
@@ -229,5 +231,47 @@ func TestDiscoverTemplatesCatalogAndSampleVars(t *testing.T) {
 		t.Error("missing multimodal/call_quality_audio in catalog")
 	} else if audio.Multimodal {
 		t.Error("multimodal/call_quality_audio should have Multimodal=false (text-only transcript template)")
+	}
+
+	// Verify graduated PDP templates default isolate modes and support runtime isolate override.
+	for _, tc := range []struct {
+		id         string
+		wantDefIso string
+		override   string
+	}{
+		{id: "rai/pdp_ingress_guard", wantDefIso: "none", override: "all"},
+		{id: "rai/pdp_indirect_rag_guard", wantDefIso: "all", override: "none"},
+	} {
+		entry, ok := byID[tc.id]
+		if !ok {
+			t.Errorf("missing %q in discovered template catalog", tc.id)
+			continue
+		}
+		for _, wantIso := range []struct {
+			vars map[string]any
+			want string
+		}{
+			{vars: nil, want: tc.wantDefIso},
+			{vars: map[string]any{"isolate": tc.override}, want: tc.override},
+		} {
+			rendered, err := eng.RenderFile(entry.Path, wantIso.vars)
+			if err != nil {
+				t.Errorf("RenderFile(%q, %v) error: %v", tc.id, wantIso.vars, err)
+				continue
+			}
+			schemaStr, _, err := template.ParseStructuredPayload(rendered, nil)
+			if err != nil {
+				t.Errorf("ParseStructuredPayload(%q) error: %v", tc.id, err)
+				continue
+			}
+			var s struct {
+				Isolate string `json:"isolate"`
+			}
+			if err := json.Unmarshal([]byte(schemaStr), &s); err != nil {
+				t.Errorf("unmarshal schema for %q: %v", tc.id, err)
+			} else if s.Isolate != wantIso.want {
+				t.Errorf("%q isolate=%q, want %q (vars=%v)", tc.id, s.Isolate, wantIso.want, wantIso.vars)
+			}
+		}
 	}
 }

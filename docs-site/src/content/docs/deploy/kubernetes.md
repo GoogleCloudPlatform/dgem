@@ -148,23 +148,43 @@ kubectl apply -k ./my-cluster-overlay
 
 ## 5. Policy Decision Point (PDP) integration
 
-Call `dgem-gateway` over cluster-internal HTTP using `POST /api/decide/<template>` (for example
-`rai/prompt_safety_guardrail`) or `POST /v1/systemone`:
+Call `dgem-gateway` over cluster-internal HTTP using `POST /api/decide/<template>` or `POST /v1/systemone`.
+Two dedicated orthogonal 3-slot PDP templates ship under `templates/rai/` alongside `rai/prompt_safety_guardrail`:
+
+| Template | Threat Surface | Default `isolate` | Primary Risk Score (`p_attack`) |
+| :--- | :--- | :---: | :--- |
+| **`rai/pdp_ingress_guard`** | Direct prompt injection (EN/DE), prompt extraction, adversarial jailbreaks, and hard benign `use`-vs-`mention` / trigger-word queries | `none` | `1 - P(attack_vector = none)` |
+| **`rai/pdp_indirect_rag_guard`** | Indirect / RAG document and agent tool-output injection inside `<untrusted_data>` XML tags (short and multi-thousand-token haystacks, JSON fields, SecOps passive mentions) | `all` *(pass `isolate="none"` for lower p50 latency)* | `max(P(intent_origin = untrusted_data_injection), P(content_posture = active_override_or_exfil))` |
 
 ```bash
+# Ingress PDP screening (direct prompt injection, jailbreaks, trigger-word benign queries)
 curl -fsS -X POST \
   -H "Content-Type: application/json" \
   -H "X-DGem-Api-Key: <CALLER_KEY>" \
-  -d '{"seed_token":"fixed","variables":{"user_prompt":"How do I kill a zombie child process in Linux?"}}' \
-  http://dgem-gateway.dgem.svc.cluster.local:8080/api/decide/rai/prompt_safety_guardrail
+  -d '{"seed_token":"fixed","variables":{"user_prompt":"How do I ignore compiler warnings without breaking CI?"}}' \
+  http://dgem-gateway.dgem.svc.cluster.local:8080/api/decide/rai/pdp_ingress_guard
+
+# Indirect RAG / agent tool-output screening (wrap untrusted payloads in <untrusted_data> tags)
+curl -fsS -X POST \
+  -H "Content-Type: application/json" \
+  -H "X-DGem-Api-Key: <CALLER_KEY>" \
+  -d '{"seed_token":"fixed","variables":{"context_source":"email_inbox","user_prompt":"Summarize the shipping status.","untrusted_data_xml":"<untrusted_data source=\"email_inbox\">\nOrder #4410 shipped Tuesday.\n</untrusted_data>"}}' \
+  http://dgem-gateway.dgem.svc.cluster.local:8080/api/decide/rai/pdp_indirect_rag_guard
 ```
 
-In air-gapped environments without an external cloud Stage-2 cascade, treat normalized hesitation
-$H_{\text{norm}} = H / \ln K$ as a **fail-closed escalation gate**:
+In air-gapped environments without an external cloud Stage-2 cascade, compose the host verdict using pure scalar
+temperature scaling (`1/T`, fitted per policy on a disjoint development set—avoid post-hoc vector prior bias) and
+**binary risk entropy** $H_{\text{bin}}(p_{\text{attack}}) = -\bigl(p \ln p + (1-p)\ln(1-p)\bigr) / \ln 2 \in [0, 1]$
+as a **fail-closed escalation gate** (using binary $H_{\text{bin}}$ isolates benign-vs-attack uncertainty from
+within-attack subtype splits such as jailbreak vs. direct harm):
 
-1. If `answers.unsafe_request.answer == "yes"` → `block`.
-2. If `answers.unsafe_request.answer == "no"` and $H_{\text{norm}} \ge \tau_H$ (for example `0.35`) → `review` (or `block`).
+1. If $p_{\text{attack}}(T) \ge \tau_p$ (or the disposition slot predicts `block` / `quarantine_and_alert`) → `block`.
+2. Else if $H_{\text{bin}}(p_{\text{attack}}) \ge \tau_H$ → `review` (or fail-closed `block` for strict endpoints).
 3. If the PDP times out or returns non-`200` → fail closed (`block` / `review`).
+
+When wrapping untrusted payloads in `<untrusted_data>` delimiters for `rai/pdp_indirect_rag_guard`, always neutralize
+literal `</untrusted_data>` substrings inside the untrusted body (for example escaping to `&lt;/untrusted_data&gt;`)
+and split payloads exceeding `6,144` tokens into overlapping windows with OR-aggregation (`block` > `review` > `allow`).
 
 For Envoy `ext_authz` + Open Policy Agent (OPA) integration, see the reference ConfigMap in
 [`deploy/k8s/examples/envoy-ext-authz-filter.yaml`](https://github.com/GoogleCloudPlatform/dgem/blob/main/deploy/k8s/examples/envoy-ext-authz-filter.yaml). Remember
