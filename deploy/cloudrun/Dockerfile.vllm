@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,38 +13,87 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Dockerfile for DiffusionGemma with Structured Reads (vLLM PR #57250) on Google Cloud Run
-FROM vllm/vllm-openai:latest
+# Raw vLLM Serving Image for DiffusionGemma (Pinned Digest, Air-Gap Capable)
+#
+# Standard dgem deployments (including Cloud Run, Vertex AI, and Kubernetes PDP)
+# should use ./Dockerfile (lean) + ./Dockerfile.weights (baked) which bundle
+# structured_server.py (/v1/systemone, /health, /ready, X-DGem-Key, warmup).
+# Use this Dockerfile only when you need raw vLLM OpenAI-compatible serving
+# directly on a pinned digest with optional baked weights for air-gapped clusters.
 
-LABEL org.opencontainers.image.source="https://github.com/GoogleCloudPlatform/dgem"
-LABEL description="vLLM with DiffusionGemma discrete block diffusion structured reads overlay"
+ARG BASE=vllm/vllm-openai:nightly-a9eafde59cbd55182dc2265cc398b7186f0a0eaa@sha256:896b7652343b6230cf788f4f1744563539f461f0454f30c5c7bb96ee9f8a34be
+FROM ${BASE}
 
-# Copy local patch script
-COPY patch_vllm.py /tmp/patch_vllm.py
+ARG VLLM_COMMIT=a9eafde59cbd55182dc2265cc398b7186f0a0eaa
+ARG WEIGHTS_PRECISION=nvfp4
+ARG WEIGHTS_REPO=""
+ARG WEIGHTS_REV=""
+ARG BAKE_WEIGHTS=0
 
-# Install git, overlay Matt Mastracci's PR #57250 branch, apply custom ops patch, and verify
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && \
-    git clone --depth 1 -b structured-reads-main https://github.com/mmastrac/vllm.git /tmp/vllm-pr && \
-    VLLM_PATH=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))") && \
-    echo "Overlaying PR #57250 files into $VLLM_PATH..." && \
-    cp -r /tmp/vllm-pr/vllm/* "$VLLM_PATH/" && \
-    mkdir -p /opt/diffusion_reads && \
-    cp -r /tmp/vllm-pr/examples/features/diffusion_reads/* /opt/diffusion_reads/ && \
-    python3 /tmp/patch_vllm.py && \
-    rm -rf /tmp/vllm-pr /tmp/patch_vllm.py /var/lib/apt/lists/* && \
-    python3 -c "import vllm; print('vLLM verification successful, version:', vllm.__version__)"
+LABEL org.opencontainers.image.title="dgem-vllm-raw" \
+      org.opencontainers.image.description="Pinned vLLM nightly runtime for DiffusionGemma discrete block diffusion structured reads" \
+      org.opencontainers.image.source="https://github.com/GoogleCloudPlatform/dgem" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      dev.dgem.vllm.commit="${VLLM_COMMIT}" \
+      dev.dgem.weights.precision="${WEIGHTS_PRECISION}"
 
-# Environment settings for Cloud Run
-ENV PORT=8080
-ENV HOST=0.0.0.0
-ENV PYTHONUNBUFFERED=1
+COPY patches/link_cuda_headers.sh /tmp/link_cuda_headers.sh
+RUN bash /tmp/link_cuda_headers.sh && rm /tmp/link_cuda_headers.sh && \
+    pip install --no-cache-dir compressed-tensors huggingface_hub && \
+    python3 -c "import vllm; print('vLLM verified:', vllm.__version__)"
+
+# Optional baked weights for zero-egress clusters (set --build-arg BAKE_WEIGHTS=1).
+RUN --mount=type=secret,id=hf_token,required=false \
+    set -eu; \
+    if [ "${BAKE_WEIGHTS}" = "1" ]; then \
+      if [ -f /run/secrets/hf_token ]; then \
+        export HF_TOKEN="$(tr -d '\r\n' < /run/secrets/hf_token)"; \
+      fi; \
+      mkdir -p /opt/dgemma/weights; \
+      WEIGHTS_PRECISION="${WEIGHTS_PRECISION}" WEIGHTS_REPO="${WEIGHTS_REPO}" WEIGHTS_REV="${WEIGHTS_REV}" \
+      python3 - <<'PY'
+import glob, os
+from huggingface_hub import snapshot_download
+PRESETS = {
+    "nvfp4": "nvidia/diffusiongemma-26B-A4B-it-NVFP4",
+    "fp8": "RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic",
+    "bf16": "google/diffusiongemma-26B-A4B-it",
+}
+precision = os.environ.get("WEIGHTS_PRECISION", "nvfp4").strip().lower()
+repo = os.environ.get("WEIGHTS_REPO", "").strip() or PRESETS.get(precision, "")
+if not repo:
+    raise SystemExit(f"Unsupported WEIGHTS_PRECISION={precision!r} without WEIGHTS_REPO")
+rev = os.environ.get("WEIGHTS_REV", "").strip() or None
+snapshot_download(repo_id=repo, revision=rev, local_dir="/opt/dgemma/weights")
+if not os.path.isfile("/opt/dgemma/weights/config.json") or not glob.glob("/opt/dgemma/weights/*.safetensors"):
+    raise SystemExit("Baked checkpoint verification failed in /opt/dgemma/weights")
+PY
+      rm -rf /root/.cache/huggingface /tmp/huggingface; \
+    fi
+
+ENV PORT=8080 \
+    HOST=0.0.0.0 \
+    MODEL=/opt/dgemma/weights \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    HF_DATASETS_OFFLINE=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    VLLM_DO_NOT_TRACK=1 \
+    DO_NOT_TRACK=1
+
 EXPOSE 8080
 
-# Default serving configuration using 4-bit NVFP4 weights optimized for RTX Pro 6000 / L4
+HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
+  CMD python3 -c "import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)" || exit 1
+
 ENTRYPOINT ["vllm", "serve"]
-CMD ["nvidia/diffusiongemma-26B-A4B-it-NVFP4", \
-     "--diffusion-config", "{\"canvas_length\": 32}", \
+CMD ["/opt/dgemma/weights", \
+     "--served-model-name", "dgemma", \
+     "--trust-remote-code", \
+     "--diffusion-config", "{\"canvas_length\": 128}", \
      "--max-logprobs", "32", \
      "--enable-prefix-caching", \
+     "--enforce-eager", \
      "--port", "8080", \
      "--host", "0.0.0.0"]

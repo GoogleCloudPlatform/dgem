@@ -12,7 +12,7 @@ There are two images, both defined in `deploy/cloudrun/`:
 | Image | Dockerfile | Weights | Use it for |
 | :--- | :--- | :--- | :--- |
 | **Lean** (`dgemma`) | `deploy/cloudrun/Dockerfile` | Not in the image. At boot the container uses weights mounted at `MODEL`, stages them from a `gs://` URI (`DGEM_WEIGHTS_URI`, or `AIP_STORAGE_URI` on Vertex AI), or downloads the public NVFP4 checkpoint from Hugging Face (`MODEL_HF`) | Cloud Run GPU (recommended), Vertex AI, GCE VMs, local Docker |
-| **Baked weights** | `deploy/cloudrun/Dockerfile.weights` | NVFP4 weights copied into the image at `/opt/dgemma/weights` at build time | Hosts without access to Cloud Storage or Hugging Face at boot (offline or air-gapped). Much larger, so pulls are slow |
+| **Baked weights** | `deploy/cloudrun/Dockerfile.weights` | Parameterized `NVFP4`, `FP8`, or `BF16` weights baked into `/opt/dgemma/weights` at build time with `HF_HUB_OFFLINE=1` and `DGEM_AIRGAP=1` | Air-gapped / zero-egress Kubernetes and hosts without access to Cloud Storage or Hugging Face at boot. Larger image pulls |
 
 The lean image is built on the official `vllm/vllm-openai` nightly image, pinned by commit and digest, and adds
 `structured_server.py`, `entrypoint.sh` and a static `dgem` binary. A running container reports its build in
@@ -91,20 +91,77 @@ options. For Vertex AI pass the same image as `IMAGE_URI` to `scripts/deploy_ver
 
 ## 5. Build the baked-weights image (optional)
 
-`deploy/cloudrun/Dockerfile.weights` starts from a lean image (`BASE` build argument) and downloads the NVFP4
-checkpoint into `/opt/dgemma/weights` at build time, setting `MODEL=/opt/dgemma/weights`. Build the lean image
-first (section 2), then build on top of it with `deploy/cloudrun/cloudbuild-weights.yaml`. It reads
-`<REGION>-docker.pkg.dev/<PROJECT>/dgem/dgemma:<tag>` and pushes `.../dgem/dgemma-weights:<tag>` in the project
-you submit to (override `_REGISTRY`, `_BASE_IMAGE` or `_IMAGE` for other names):
+`deploy/cloudrun/Dockerfile.weights` starts from a lean serving image (`BASE` build argument), bakes the selected
+checkpoint into `/opt/dgemma/weights` with a provenance manifest (`.weights-manifest.json`), and sets
+`WEIGHTS_SOURCE=baked`, `DGEM_AIRGAP=1`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `VLLM_DO_NOT_TRACK=1`, and
+`DGEM_IMAGE_URLS=deny` so the container never makes outbound DNS or HTTP requests at startup or inference time.
+
+| `--precision` / `_PRECISION` | Default Checkpoint (`WEIGHTS_REPO`) | Recommended GPU Architecture | Default Runtime Knobs |
+| :--- | :--- | :--- | :--- |
+| **`nvfp4`** *(default)* | `nvidia/diffusiongemma-26B-A4B-it-NVFP4` (~18 GiB) | Blackwell (`RTX PRO 6000`), Ada (`L4`) | `ENFORCE_EAGER=1` (fixed-seed reproducible) |
+| **`fp8`** | `RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic` (~29 GiB) | Hopper (`H100`), Blackwell | `ENFORCE_EAGER=0` (CUDA graphs, fixed-seed reproducible) |
+| **`bf16`** | `google/diffusiongemma-26B-A4B-it` (~52 GiB) | Hopper (`H100`), Ampere (`A100`), Blackwell | `KV_CACHE_DTYPE=bfloat16` (required on A100 SM80) |
+| **`custom`** | Explicit `WEIGHTS_REPO` (+ optional `WEIGHTS_REV`) | Any supported GPU | Caller-specified |
+
+### Local OCI build (Docker / Podman) with optional offline bundle export
+
+Use `scripts/build_airgap_images.sh` to build the lean serving image, precision-baked serving image, and non-root
+air-gapped gateway image (`DGEM_GCP_AUTH=0`, `DGEM_AIRGAP=1`, UID `65532`), and optionally export `.tar` archives with
+`SHA256SUMS` for transfer into an air-gapped private registry:
+
+```bash
+# Blackwell (NVFP4, eager deterministic):
+./scripts/build_airgap_images.sh \
+  --registry <REGISTRY>/dgem \
+  --precision nvfp4 \
+  --tag "$(git rev-parse --short HEAD)" \
+  --save-dir ./airgap-bundle
+
+# Hopper H100 (FP8 + CUDA graphs), pinning an exact checkpoint revision:
+./scripts/build_airgap_images.sh \
+  --registry <REGISTRY>/dgem \
+  --precision fp8 \
+  --weights-rev <COMMIT_SHA> \
+  --tag "$(git rev-parse --short HEAD)"
+
+# Pass a Hugging Face token via BuildKit secret (never baked into image layers):
+./scripts/build_airgap_images.sh \
+  --registry <REGISTRY>/dgem \
+  --precision bf16 \
+  --hf-token-file "$HOME/.cache/huggingface/token"
+```
+
+### Cloud Build
+
+Build the lean image first (section 2), then build on top of it with `deploy/cloudrun/cloudbuild-weights.yaml` (or run
+`./scripts/build_airgap_images.sh --cloud-build --project <PROJECT> --precision <nvfp4|fp8|bf16>`):
 
 ```bash
 gcloud builds submit deploy/cloudrun --project=<PROJECT> \
   --config=deploy/cloudrun/cloudbuild-weights.yaml \
-  --substitutions=_TAG=<tag of the lean image>
+  --substitutions=_TAG=<tag of the lean image>,_PRECISION=nvfp4
 ```
 
-On Cloud Run, prefer the lean image with weights staged in Cloud Storage: the baked image is large, so a fresh
-instance spends minutes pulling it and cold starts are not faster.
+### Air-gap verification (`--network=none`)
+
+Verify OCI metadata, offline `entrypoint.sh` resolution, and zero-egress startup before pushing to an air-gapped
+cluster:
+
+```bash
+# Verify baked serving image (metadata + --network=none entrypoint dry-run; add --gpu on a GPU host for live /ready):
+./scripts/verify_airgap_image.sh --role serving --image <REGISTRY>/dgem/dgemma-weights-nvfp4:<tag> --precision nvfp4
+
+# Verify lean serving image with a mounted host/PVC weights directory:
+./scripts/verify_airgap_image.sh --role serving --image <REGISTRY>/dgem/dgemma:<tag> --weights-dir /path/to/weights
+
+# Verify non-root air-gapped gateway image under --network=none (/health + /api/templates):
+./scripts/verify_airgap_image.sh --role gateway --image <REGISTRY>/dgem/dgem-gateway-airgap:<tag>
+```
+
+On Cloud Run, prefer the lean image with weights staged in Cloud Storage: baked images are large, so fresh serverless
+instances spend minutes pulling them and cold starts are not faster. In air-gapped Kubernetes clusters, choose between
+baked OCI images (`WEIGHTS_SOURCE=baked`) or the lean serving image mounted to a `ReadOnlyMany` PVC
+(`WEIGHTS_SOURCE=pvc`, `MODEL=/mnt/weights`).
 
 ---
 
@@ -177,8 +234,12 @@ docker run --gpus all -p 8080:8080 \
 | **`DGEM_SERVER_KEY`** | `""` (off) | Service-to-service secret. When set, every `POST` needs header `X-DGem-Key` with one of the keys (comma-separated to rotate; callers send the first entry); `GET /health` stays open. Use it when the serving image is reachable by more than your own services, for example a Vertex dedicated endpoint: give it to services that call the server (your gateway, batch jobs, probes), not to people, and route people through an authenticated gateway so access is tracked. Callers send it when their own `DGEM_SERVER_KEY` is set (`dgem` CLI and gateway, `dgem systemone serve`, `scripts/matrix`, `scripts/probe.py`, `scripts/serving_speed.py`, `scripts/contract_diff.py`). Unlike `API_KEY` it works on Vertex and Cloud Run, where `Authorization` carries the Google token. The deploy scripts set it from the Secret Manager secret `dgem-server-key` when it exists ([Vertex](/dgem/deploy/vertex/#1-prerequisites)). |
 | **`DGEM_IMAGE_URLS`** | `deny` | Whether the server lets vLLM fetch http(s) image URLs from requests. `deny` accepts images only as data: URIs or multipart uploads and answers 400 to a URL: the serving image has network egress, so a URL could be steered to the metadata server or internal hosts. The `dgem` CLI and gateway fetch URLs themselves and send data: URIs, so they work with `deny`. `allow` restores the old behaviour for trusted callers only. |
 | **`CANVAS`** | `128` | Served diffusion canvas length in tokens. |
-| **`MODEL`** | `/mnt/gcs/dgemma` | Weights path. Baked weights at `/opt/dgemma/weights` are used automatically; a mounted path is used if it has `config.json`; otherwise weights are staged from `DGEM_WEIGHTS_URI` (a `gs://` URI) or downloaded from `MODEL_HF`. |
-| **`MODEL_HF`** | `nvidia/diffusiongemma-26B-A4B-it-NVFP4` | Hugging Face repo downloaded when no weights are baked, mounted or staged. |
+| **`MODEL`** | `/mnt/gcs/dgemma` | Weights path. Baked weights at `/opt/dgemma/weights` are used automatically; a mounted path is used if it has `config.json`; otherwise (when not air-gapped) weights are staged from `DGEM_WEIGHTS_URI` (a `gs://` URI) or downloaded from `MODEL_HF`. |
+| **`WEIGHTS_SOURCE`** | `""` (auto) | `baked` (require `/opt/dgemma/weights` or explicit local `MODEL`) or `pvc` (require mounted `MODEL` with `config.json` and `*.safetensors`). Both enable air-gap mode and fail fast instead of downloading from the internet. |
+| **`DGEM_AIRGAP`** | `0` (`1` in baked image) | `1` enforces zero-egress startup (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `VLLM_DO_NOT_TRACK=1`, `DGEM_IMAGE_URLS=deny`), skips `metadata.google.internal` lookups (in both serving and gateway), and refuses GCS/Hugging Face downloads. |
+| **`MODEL_HF`** | `nvidia/diffusiongemma-26B-A4B-it-NVFP4` | Hugging Face repo downloaded when no weights are baked, mounted, or staged (disabled when `DGEM_AIRGAP=1`). |
+| **`KV_CACHE_DTYPE`** | `""` (vLLM default) | Optional `--kv-cache-dtype` flag passed to `vllm serve` (set `bfloat16` on Ampere A100 SM80 GPUs). |
+| **`TENSOR_PARALLEL_SIZE`** | `1` | Guarded at `1`: upstream vLLM `diffusion_constrained` requires `TP=1` (scale horizontally with replicas). |
 | **`DEFAULT_SAMPLES`**, **`MAX_INFLIGHT`** | `1`, `8` | Samples for schemas without `samples`; decisions processed at once (the rest queue). |
 | **`MAX_MODEL_LEN`** | `4096` (image); deploy scripts set `8192` on RTX PRO 6000 | Longest prompt plus answer, in tokens. Longer prompts are refused. |
 | **`DEFAULT_ISOLATE`**, **`ISOLATE_AUTO_MAX`**, **`ISOLATE_MAX_QUESTIONS`** | `auto`, `3`, `8` | Which questions get a read of their own when a request doesn't say: `auto` (yes/no questions in text requests of 2–3 questions with at least 2 yes/no; from v0.3.0), `none` (one joint read, the behaviour before v0.3.0), `noul` (every yes/no question, requests of 2–8 questions) or `all`. A request can set `"isolate"`, and a question `"alone": true/false`. See [reading yes/no questions alone](/dgem/policies/prompt-layout/#yesno-questions-in-small-requests-are-read-alone). |

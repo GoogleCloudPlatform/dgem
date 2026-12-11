@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.7
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,23 +13,141 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# DiffusionGemma Self-Contained Baked-Weights Image (~29 GB)
-# Bakes nvidia/diffusiongemma-26B-A4B-it-NVFP4 weights directly into /opt/dgemma/weights
+# DiffusionGemma Self-Contained Air-Gapped Baked-Weights OCI Image
+# Supports parameterized precision builds for zero-egress Kubernetes / GDC clusters:
+#   - nvfp4 (default, ~18 GiB weights): Blackwell (RTX PRO 6000, ENFORCE_EAGER=1) / Ada (L4)
+#   - fp8   (~29 GiB weights):          Hopper (H100, ENFORCE_EAGER=0) / Blackwell
+#   - bf16  (~52 GiB weights):          Hopper (H100) / Ampere (A100, KV_CACHE_DTYPE=bfloat16) / Blackwell
+#   - custom:                           Explicit WEIGHTS_REPO (+ optional WEIGHTS_REV)
+#
+# Optional Hugging Face token for gated checkpoints (never baked into image layers):
+#   docker build --secret id=hf_token,src=$HOME/.cache/huggingface/token ...
 
-# BASE is the serving image built from ./Dockerfile, e.g. us-central1-docker.pkg.dev/<PROJECT>/dgem/dgemma:<tag>
+# BASE is the lean serving image built from ./Dockerfile, e.g. <REGISTRY>/dgemma:<tag>
 ARG BASE
 FROM ${BASE}
 
+ARG WEIGHTS_PRECISION=nvfp4
+ARG WEIGHTS_REPO=""
+ARG WEIGHTS_REV=""
+ARG ENFORCE_EAGER_DEFAULT=1
+ARG KV_CACHE_DTYPE_DEFAULT=""
+
 USER root
 
-RUN mkdir -p /opt/dgemma/weights && \
-    python3 -c "\
-from huggingface_hub import snapshot_download; \
-print('==> Downloading NVFP4 weights into container image layer...'); \
-snapshot_download(repo_id='nvidia/diffusiongemma-26B-A4B-it-NVFP4', local_dir='/opt/dgemma/weights')\
-"
+RUN --mount=type=secret,id=hf_token,required=false \
+    set -eu; \
+    HF_TOKEN_FILE="/run/secrets/hf_token"; \
+    if [ -f "$HF_TOKEN_FILE" ]; then \
+      export HF_TOKEN="$(tr -d '\r\n' < "$HF_TOKEN_FILE")"; \
+    fi; \
+    mkdir -p /opt/dgemma/weights; \
+    WEIGHTS_PRECISION="${WEIGHTS_PRECISION}" \
+    WEIGHTS_REPO="${WEIGHTS_REPO}" \
+    WEIGHTS_REV="${WEIGHTS_REV}" \
+    python3 - <<'PY'
+import glob
+import hashlib
+import json
+import os
+import sys
+from huggingface_hub import HfApi, snapshot_download
 
-ENV MODEL=/opt/dgemma/weights
-ENV WEIGHTS_SOURCE=baked
+PRESETS = {
+    "nvfp4": "nvidia/diffusiongemma-26B-A4B-it-NVFP4",
+    "fp8": "RedHatAI/diffusiongemma-26B-A4B-it-FP8-dynamic",
+    "bf16": "google/diffusiongemma-26B-A4B-it",
+}
+
+precision = os.environ.get("WEIGHTS_PRECISION", "nvfp4").strip().lower()
+repo_id = os.environ.get("WEIGHTS_REPO", "").strip()
+rev = os.environ.get("WEIGHTS_REV", "").strip() or None
+
+if not repo_id:
+    if precision not in PRESETS:
+        raise SystemExit(
+            f"Unsupported WEIGHTS_PRECISION={precision!r} without explicit WEIGHTS_REPO. "
+            f"Use one of {sorted(PRESETS)} or pass --build-arg WEIGHTS_REPO=<org/repo>."
+        )
+    repo_id = PRESETS[precision]
+
+local_dir = "/opt/dgemma/weights"
+print(f"==> Baking {precision} weights from {repo_id} (rev={rev or 'main'}) into {local_dir}...", flush=True)
+snapshot_download(
+    repo_id=repo_id,
+    revision=rev,
+    local_dir=local_dir,
+)
+
+config_path = os.path.join(local_dir, "config.json")
+if not os.path.isfile(config_path):
+    raise SystemExit(f"Baked checkpoint verification failed: missing {config_path}")
+
+shards = sorted(glob.glob(os.path.join(local_dir, "*.safetensors")))
+if not shards:
+    raise SystemExit(f"Baked checkpoint verification failed: no *.safetensors files found in {local_dir}")
+
+total_bytes = 0
+file_count = 0
+for root, _, files in os.walk(local_dir):
+    for name in files:
+        p = os.path.join(root, name)
+        if os.path.isfile(p):
+            total_bytes += os.path.getsize(p)
+            file_count += 1
+
+with open(config_path, "rb") as cf:
+    config_sha256 = hashlib.sha256(cf.read()).hexdigest()
+
+resolved_sha = rev or ""
+try:
+    info = HfApi().model_info(repo_id=repo_id, revision=rev)
+    if getattr(info, "sha", None):
+        resolved_sha = info.sha
+except Exception as exc:
+    print(f"==> Note: could not query resolved HF commit SHA ({exc})", file=sys.stderr)
+
+manifest = {
+    "precision": precision,
+    "repo_id": repo_id,
+    "requested_revision": rev or "",
+    "resolved_sha": resolved_sha,
+    "shard_count": len(shards),
+    "file_count": file_count,
+    "total_bytes": total_bytes,
+    "total_gib": round(total_bytes / (1024 ** 3), 2),
+    "config_sha256": config_sha256,
+}
+with open(os.path.join(local_dir, ".weights-manifest.json"), "w") as mf:
+    json.dump(manifest, mf, indent=2, sort_keys=True)
+print(f"==> Baked {manifest['shard_count']} safetensors shards ({manifest['total_gib']} GiB), config sha256={config_sha256[:12]}", flush=True)
+PY
+    rm -rf /root/.cache/huggingface /tmp/huggingface
+
+LABEL dev.dgem.airgap="true" \
+      dev.dgem.weights.source="baked" \
+      dev.dgem.weights.precision="${WEIGHTS_PRECISION}" \
+      dev.dgem.weights.repo="${WEIGHTS_REPO}" \
+      dev.dgem.weights.revision="${WEIGHTS_REV}"
+
+# Air-gapped runtime defaults: zero outbound Hugging Face, telemetry, or image URL fetches.
+ENV MODEL=/opt/dgemma/weights \
+    WEIGHTS_SOURCE=baked \
+    DGEM_WEIGHTS_PRECISION=${WEIGHTS_PRECISION} \
+    DGEM_AIRGAP=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    HF_DATASETS_OFFLINE=1 \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    VLLM_DO_NOT_TRACK=1 \
+    DO_NOT_TRACK=1 \
+    DGEM_IMAGE_URLS=deny \
+    ENFORCE_EAGER=${ENFORCE_EAGER_DEFAULT} \
+    KV_CACHE_DTYPE=${KV_CACHE_DTYPE_DEFAULT}
+
 EXPOSE 8080 8081 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --retries=3 \
+  CMD python3 -c "import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/ready', timeout=3)" || exit 1
+
 ENTRYPOINT ["/entrypoint.sh"]

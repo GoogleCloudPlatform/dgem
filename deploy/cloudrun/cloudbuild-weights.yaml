@@ -12,22 +12,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Baked-weights image on top of the serving image built by cloudbuild.yaml (inherits its version labels and env).
+# Air-gapped baked-weights OCI image built on top of the lean serving image (cloudbuild.yaml).
+# Parameterized by precision (_PRECISION: nvfp4 | fp8 | bf16 | custom) and optional _WEIGHTS_REPO / _WEIGHTS_REV.
 #   gcloud builds submit deploy/cloudrun --project=<PROJECT> --config=deploy/cloudrun/cloudbuild-weights.yaml \
-#     --substitutions=_TAG=<tag of the serving image>
+#     --substitutions=_TAG=<tag of the lean image>,_PRECISION=nvfp4
+#   gcloud builds submit deploy/cloudrun --project=<PROJECT> --config=deploy/cloudrun/cloudbuild-weights.yaml \
+#     --substitutions=_TAG=<tag>,_PRECISION=fp8,_ENFORCE_EAGER=0,_IMAGE=dgemma-weights-fp8
+#   gcloud builds submit deploy/cloudrun --project=<PROJECT> --config=deploy/cloudrun/cloudbuild-weights.yaml \
+#     --substitutions=_TAG=<tag>,_PRECISION=bf16,_KV_CACHE_DTYPE=bfloat16,_IMAGE=dgemma-weights-bf16
 substitutions:
   _REGISTRY: us-central1-docker.pkg.dev/${PROJECT_ID}/dgem
   _BASE_IMAGE: dgemma
   _IMAGE: dgemma-weights
   _TAG: dev
+  _PRECISION: nvfp4
+  _WEIGHTS_REPO: ''
+  _WEIGHTS_REV: ''
+  _ENFORCE_EAGER: '1'
+  _KV_CACHE_DTYPE: ''
 steps:
   - name: 'gcr.io/cloud-builders/docker'
+    env:
+      - 'DOCKER_BUILDKIT=1'
     args:
       - 'build'
       - '-f'
       - 'Dockerfile.weights'
       - '--build-arg'
       - 'BASE=${_REGISTRY}/${_BASE_IMAGE}:${_TAG}'
+      - '--build-arg'
+      - 'WEIGHTS_PRECISION=${_PRECISION}'
+      - '--build-arg'
+      - 'WEIGHTS_REPO=${_WEIGHTS_REPO}'
+      - '--build-arg'
+      - 'WEIGHTS_REV=${_WEIGHTS_REV}'
+      - '--build-arg'
+      - 'ENFORCE_EAGER_DEFAULT=${_ENFORCE_EAGER}'
+      - '--build-arg'
+      - 'KV_CACHE_DTYPE_DEFAULT=${_KV_CACHE_DTYPE}'
       - '-t'
       - '${_REGISTRY}/${_IMAGE}:${_TAG}'
       - '.'
@@ -35,6 +57,6 @@ images:
   - '${_REGISTRY}/${_IMAGE}:${_TAG}'
 options:
   machineType: 'E2_HIGHCPU_32'
-  diskSizeGb: 200
+  diskSizeGb: 300
   dynamicSubstitutions: true
 timeout: '3600s'
