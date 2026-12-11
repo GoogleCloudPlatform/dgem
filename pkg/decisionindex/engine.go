@@ -604,21 +604,41 @@ func FormatState(state any) string {
 	}
 }
 
-// formatStateRaw renders state identically to the serving image's /v1/systemone handler (jev_state):
-// strings pass through verbatim as plain text (without wrapping in {"state": ...}); structured values
-// serialize as compact JSON with HTML characters unescaped.
+// formatStateRaw renders state for single-pass /v1/systemone bodies forwarded over /v1/chat/completions.
+// structured_server.py validates text-only user messages with json.loads(), so every non-empty return value
+// must be valid JSON: pre-serialized JSON objects/arrays pass through intact, plain-text strings serialize
+// as a JSON string (avoiding {"state": ...} wrapping), and structured values serialize as compact JSON with
+// HTML characters unescaped.
 func formatStateRaw(state any) string {
 	if state == nil {
 		return ""
 	}
 	if s, ok := state.(string); ok {
-		return s
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" {
+			return ""
+		}
+		if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
+			(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+			if json.Valid([]byte(trimmed)) {
+				return trimmed
+			}
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(s); err != nil {
+			b, _ := json.Marshal(s)
+			return string(b)
+		}
+		return strings.TrimRight(buf.String(), "\n")
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(state); err != nil {
-		return fmt.Sprintf("%v", state)
+		b, _ := json.Marshal(fmt.Sprintf("%v", state))
+		return string(b)
 	}
 	return strings.TrimRight(buf.String(), "\n")
 }
@@ -1035,7 +1055,7 @@ func evaluateStandardBatch(
 	}
 
 	if strings.TrimSpace(stateText) == "" {
-		stateText = "Evaluate the decision questions based on the provided option criteria."
+		stateText = `{"state":"Evaluate the decision questions based on the provided option criteria."}`
 	}
 
 	resp, _, err := cli.Decide(ctx, schemaJSON, stateText, images...)
