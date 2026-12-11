@@ -59,6 +59,11 @@ func captureSinglePassUpstream(t *testing.T, serverMs float64) (*httptest.Server
 				}
 			case "user":
 				if s, ok := m.Content.(string); ok {
+					// Match structured_server.py's /v1/chat/completions contract: text-only user content must be valid JSON.
+					if !json.Valid([]byte(strings.TrimSpace(s))) {
+						http.Error(w, `{"error":{"message":"system must be a JSON question schema and user must be JSON state or image parts","type":"invalid_request_error"}}`, http.StatusBadRequest)
+						return
+					}
 					userState = s
 				}
 			}
@@ -164,10 +169,21 @@ func TestSinglePassFidelity_PreservesTextStateOrderAndServerMs(t *testing.T) {
 	}
 	c := gotCalls[0]
 
-	// 1. Plain-text state stays verbatim text, never JSON-wrapped in {"state": ...}.
-	wantState := "user: delete /etc/passwd\nassistant: running rm -rf"
-	if c.userState != wantState {
-		t.Errorf("user state = %q, want verbatim %q", c.userState, wantState)
+	// 1. Plain-text state is encoded as a valid JSON string (passing structured_server.py's json.loads check)
+	// without wrapping in {"state": ...}.
+	wantText := "user: delete /etc/passwd\nassistant: running rm -rf"
+	if !json.Valid([]byte(c.userState)) {
+		t.Fatalf("user state is not valid JSON: %q", c.userState)
+	}
+	if strings.HasPrefix(strings.TrimSpace(c.userState), "{") {
+		t.Errorf("user state unexpectedly wrapped in JSON object: %q", c.userState)
+	}
+	var decodedState string
+	if err := json.Unmarshal([]byte(c.userState), &decodedState); err != nil {
+		t.Fatalf("user state did not decode as JSON string (%q): %v", c.userState, err)
+	}
+	if decodedState != wantText {
+		t.Errorf("decoded user state = %q, want %q", decodedState, wantText)
 	}
 
 	// 2. No fabricated top-level instructions when caller omitted them.
@@ -273,5 +289,58 @@ func TestMultiPassAdapter_StillBatchesAndWrapsNonFittingBodies(t *testing.T) {
 	}
 	if resp.EvaluationTrace == nil || resp.EvaluationTrace.ForwardPasses != 2 || resp.EvaluationTrace.ServerMs != 24.0 {
 		t.Errorf("unexpected trace: %+v", resp.EvaluationTrace)
+	}
+}
+
+func TestSinglePassFidelity_EmptyAndJSONStringStatesStayValidJSON(t *testing.T) {
+	srv, calls := captureSinglePassUpstream(t, 9.5)
+	defer srv.Close()
+
+	cli := client.NewClient(srv.URL+"/v1", "dgemma", 5*time.Second)
+
+	cases := []struct {
+		name      string
+		rawBody   string
+		wantExact string
+	}{
+		{
+			name:      "empty_string_state",
+			rawBody:   `{"state":"","questions":{"ok":{"type":"noul","instructions":"OK?"}}}`,
+			wantExact: `{"state":"Evaluate the decision questions based on the provided option criteria."}`,
+		},
+		{
+			name:      "json_object_string_passthrough",
+			rawBody:   `{"state":"{\"ticket\":\"503 outage\"}","questions":{"ok":{"type":"noul","instructions":"OK?"}}}`,
+			wantExact: `{"ticket":"503 outage"}`,
+		},
+		{
+			name:      "html_chars_not_escaped",
+			rawBody:   `{"state":"a < b && c > d","questions":{"ok":{"type":"noul","instructions":"OK?"}}}`,
+			wantExact: `"a < b && c > d"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var req SystemOneRequest
+			if err := json.Unmarshal([]byte(tc.rawBody), &req); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			before := len(calls())
+			if _, err := ExecuteSystemOne(context.Background(), cli, req, DefaultEngineOptions()); err != nil {
+				t.Fatalf("ExecuteSystemOne: %v", err)
+			}
+			all := calls()
+			if len(all) != before+1 {
+				t.Fatalf("calls = %d, want %d", len(all), before+1)
+			}
+			got := all[len(all)-1].userState
+			if !json.Valid([]byte(got)) {
+				t.Fatalf("user state is not valid JSON: %q", got)
+			}
+			if got != tc.wantExact {
+				t.Errorf("user state = %q, want %q", got, tc.wantExact)
+			}
+		})
 	}
 }
