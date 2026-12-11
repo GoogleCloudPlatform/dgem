@@ -1,0 +1,44 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dgem-gateway-config
+  namespace: dgem
+  labels:
+    app.kubernetes.io/name: dgem-gateway
+    app.kubernetes.io/component: gateway
+data:
+  PORT: "8080"
+
+  # Route strictly to the in-cluster GPU serving Service; disable cloud auth
+  # and metadata server lookups for zero-egress air-gapped operation.
+  UPSTREAM_DGEMMA_URL: "http://dgem-serving.dgem.svc.cluster.local:8080/v1"
+  DGEM_DEFAULT_BACKEND: "cloudrun"
+  DGEM_BACKENDS: "cloudrun"
+  DGEM_GCP_AUTH: "0"
+  DGEM_AIRGAP: "1"
+  DGEM_IMAGE_URLS: "deny"
+
+  # SystemOne adapter & deterministic Policy Decision Point (PDP) defaults
+  DGEM_SYSTEMONE_MODE: "adapter"
+  DGEM_SYSTEMONE_MAX_CONCURRENCY: "4"
+  DGEM_SEED_TOKEN_USERS: "*"
+
+  # Optional: point to an in-cluster OpenTelemetry Collector (gRPC OTLP) to
+  # export traces without external egress. When unset in air-gap mode, the
+  # gateway skips cloud OTLP export and emits structured JSON spans to stdout.
+  # OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.monitoring.svc.cluster.local:4317"
+  # OTEL_EXPORTER_OTLP_INSECURE: "true"

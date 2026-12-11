@@ -16,9 +16,10 @@ This track takes `dgem` from your laptop to a production endpoint and keeps it r
 | 3 | [Deploy on Cloud Run](/dgem/deploy/cloud-run/) | Your own scale-to-zero GPU service: no cost when idle, a few minutes of cold start |
 | 4 | [Production on Vertex AI](/dgem/deploy/vertex/) | An always-warm endpoint with autoscaling replicas and zero cold start |
 | 5 | [Gateway and routing](/dgem/deploy/gateway/) | One URL for users, automatic failover from Vertex to Cloud Run, IAP |
-| 6 | [Latency and capacity](/dgem/operate/latency-capacity/) | Request design, engine settings and how to measure your own |
-| 7 | [Operations runbook](/dgem/operate/runbook/) | Health, promotion, rollback, teardown and troubleshooting |
-| 8 | [Monitoring and alerts](/dgem/operate/monitoring/) | Health checks, dashboards, alerts and what to do when they fire |
+| 6 | [Deploy on Kubernetes (air-gapped)](/dgem/deploy/kubernetes/) | Zero-egress Kustomize package for Blackwell/Hopper/Ampere or shared `ReadOnlyMany` PVCs, Envoy/OPA PDP integration |
+| 7 | [Latency and capacity](/dgem/operate/latency-capacity/) | Request design, engine settings and how to measure your own |
+| 8 | [Operations runbook](/dgem/operate/runbook/) | Health, promotion, rollback, teardown and troubleshooting |
+| 9 | [Monitoring and alerts](/dgem/operate/monitoring/) | Health checks, dashboards, alerts and what to do when they fire |
 
 Deciding a whole dataset rather than one request at a time? [To batch or not to batch](/dgem/deploy/batch/) compares a warm
 endpoint, Cloud Run Jobs, Dataflow and Vertex AI batch prediction, with measured cost per 1,000 decisions.

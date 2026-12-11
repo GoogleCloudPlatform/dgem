@@ -1,0 +1,60 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dgem-serving-config
+  namespace: dgem
+  labels:
+    app.kubernetes.io/name: dgem-serving
+    app.kubernetes.io/component: serving
+data:
+  # Air-gapped / zero-egress runtime enforcement
+  DGEM_AIRGAP: "1"
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  HF_DATASETS_OFFLINE: "1"
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  VLLM_DO_NOT_TRACK: "1"
+  DO_NOT_TRACK: "1"
+  DGEM_IMAGE_URLS: "deny"
+
+  # Weights source: `baked` (/opt/dgemma/weights) in baked overlays, or `pvc`
+  # (/mnt/weights) in overlays/pvc-shared-weights.
+  WEIGHTS_SOURCE: "baked"
+  MODEL: "/opt/dgemma/weights"
+
+  # Serving engine & constrained diffusion parameters
+  PORT: "8080"
+  ROLE: "default"
+  # Upstream vLLM diffusion_constrained requires TP=1; scale horizontally via replicas.
+  TENSOR_PARALLEL_SIZE: "1"
+  CANVAS: "128"
+  MAX_MODEL_LEN: "8192"
+  MAX_SEQS: "32"
+  MAX_INFLIGHT: "8"
+  GPU_UTIL: "0.40"
+  KV_CACHE_GB: "2"
+  # Eager mode preserves fixed-seed determinism on NVFP4; overlays/baked-hopper-fp8 sets 0.
+  ENFORCE_EAGER: "1"
+  DISABLE_MM: "0"
+  SELF_WARMUP: "1"
+
+  # Decision readout defaults
+  DEFAULT_SAMPLES: "1"
+  DEFAULT_LAYOUT: "document_first"
+  DEFAULT_ISOLATE: "auto"
+  DEFAULT_SEED_TOKEN: "fixed"
+  HTTP_IDLE_TIMEOUT: "120"

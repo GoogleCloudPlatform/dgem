@@ -96,17 +96,18 @@ jobs:
           patch -s /tmp/ss.py deploy/cloudrun/server/dgem.patch
           cmp /tmp/ss.py deploy/cloudrun/server/structured_server.py
 
-      - name: Run label-set, link-checker, Terraform and safety-gate unit tests
+      - name: Run label-set, link-checker, Terraform, Kubernetes and safety-gate unit tests
         run: |
           python -m unittest -v deploy/cloudrun/server/test_label_sets.py
           python -m unittest -v deploy/cloudrun/test_airgap_oci.py
           python -m unittest -v scripts/test_docs_link_check.py
           python -m unittest -v deploy/terraform/test_terraform_config.py
+          python -m unittest -v deploy/k8s/test_k8s_manifests.py
           python -m unittest -v examples/agy-safety-gate/test_dgem_gate.py
           python -m unittest -v examples/python-adk-guard/test_adk_guard.py
           python -m unittest -v scripts/test_turbo_fieldfare_server.py
           python -m unittest -v scripts/test_local_engine_detect.py
-          bash -n scripts/*turbo_fieldfare*.sh scripts/detect_local_engine.sh
+          bash -n scripts/*turbo_fieldfare*.sh scripts/detect_local_engine.sh deploy/k8s/smoke_test.sh
 
   build-studio:
     name: Build Decision Studio (Lit + TypeScript)

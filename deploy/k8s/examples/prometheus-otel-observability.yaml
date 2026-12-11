@@ -1,0 +1,121 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reference air-gapped observability stack hooks (zero external cloud egress):
+#   1. OpenTelemetry Collector ConfigMap (`monitoring` namespace) receiving
+#      OTLP/gRPC spans from `dgem-gateway` (`OTEL_EXPORTER_OTLP_ENDPOINT`) and
+#      converting spans into Prometheus metrics via `spanmetrics`.
+#   2. Prometheus alerting rules for serving readiness, gateway errors, and p99
+#      decision latency.
+#
+# Note on GPU & vLLM metrics:
+#   - Scrape cluster NVIDIA DCGM Exporter (`DCGM_FI_DEV_GPU_UTIL`,
+#     `DCGM_FI_DEV_FB_USED`) to drive GPU HPA scaling and capacity dashboards.
+#   - Inside `dgem-serving`, vLLM binds strictly to `127.0.0.1:8000` so raw
+#     completions cannot bypass `X-DGem-Key`. To collect vLLM Prometheus metrics
+#     (`http://127.0.0.1:8000/metrics`) without exposing port 8000 to the cluster
+#     network, attach a pod-local OTel Collector sidecar that scrapes only
+#     `127.0.0.1:8000/metrics` and forwards metrics via OTLP to `monitoring`.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dgem-otel-collector-config
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: dgem
+    app.kubernetes.io/component: observability-example
+data:
+  otel-collector-config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+    processors:
+      batch:
+        timeout: 2s
+        send_batch_size: 512
+    connectors:
+      spanmetrics:
+        histogram:
+          explicit:
+            buckets: [10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2.5s, 5s]
+        dimensions:
+          - name: dgem.template
+          - name: dgem.backend
+          - name: http.status_code
+    exporters:
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        namespace: dgem
+      debug:
+        verbosity: basic
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [batch]
+          exporters: [spanmetrics, debug]
+        metrics:
+          receivers: [spanmetrics]
+          processors: [batch]
+          exporters: [prometheus]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: dgem-pdp-alerts
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: dgem
+    app.kubernetes.io/component: observability-example
+spec:
+  groups:
+    - name: dgem.pdp.rules
+      interval: 30s
+      rules:
+        - alert: DGemServingNoReadyReplicas
+          expr: kube_deployment_status_replicas_available{namespace="dgem",deployment="dgem-serving"} < 1
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No ready dgem-serving GPU replicas in namespace dgem"
+            description: "All dgem-serving pods failed /ready for >2m; PDP traffic will fail closed."
+        - alert: DGemGatewayHighErrorRate
+          expr: |
+            sum(rate(dgem_calls_total{span_name=~"dgem.gateway.(decide|proxy)",status_code="STATUS_CODE_ERROR"}[5m]))
+            /
+            clamp_min(sum(rate(dgem_calls_total{span_name=~"dgem.gateway.(decide|proxy)"}[5m])), 1e-6)
+            > 0.02
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "dgem-gateway error rate exceeds 2%"
+            description: "Inspect gateway structured JSON span logs and dgem-serving /ready status."
+        - alert: DGemGatewayHighLatencyP99
+          expr: |
+            histogram_quantile(
+              0.99,
+              sum by (le) (rate(dgem_duration_milliseconds_bucket{span_name="dgem.gateway.decide"}[5m]))
+            ) > 1000
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "dgem-gateway p99 decision latency exceeds 1000ms"
+            description: "Check GPU duty cycle (DCGM_FI_DEV_GPU_UTIL) and consider adding TP=1 serving replicas."
