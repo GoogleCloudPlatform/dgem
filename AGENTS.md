@@ -23,8 +23,8 @@ banner, issue-template redirect, `go.mod` `Deprecated` line).
 
 ## Build and test
 ```bash
-make build                      # ./bin/dgem
-go vet ./... && go test ./...   # unset DGEM_VERTEX_URL first if it is set in your shell
+make build                              # ./bin/dgem
+go vet ./... && go test -p 2 -race ./... # unset DGEM_VERTEX_URL first if it is set in your shell
 go -C examples vet ./... && go -C examples test ./...
 python3 -m unittest scripts/matrix/test_matrix.py
 python3 -m unittest deploy/cloudrun/server/test_server_key.py deploy/cloudrun/server/test_media_fields.py \
@@ -87,7 +87,13 @@ After changing `studio/src/*`: `npm --prefix studio run build && go build -o bin
 - **Uncertainty in the UI** is shown as Hesitation % (normalized entropy; <16% clear, 16–50% somewhat unsure,
   >50% very unsure) via `studio/src/hesitation.ts`. `cascade_threshold` is raw nats. Raw restricted-softmax
   probabilities are an uncertainty signal; call probabilities "calibrated" only when fitted per policy on held-out data.
-  Label simulated numbers as illustrative.
+  For multi-class guardrails where multiple positive/attack subtypes map to a single binary enforcement disposition
+  (`block`/`quarantine`), host escalation should compute binary risk entropy `H_bin(p_attack)` over the aggregated
+  positive-class probability rather than raw multi-class `H_norm_max` so within-attack subtype ambiguity does not
+  degrade escalation AUROC. Label simulated numbers as illustrative.
+- **Concurrent test handlers under `-race`.** Guard any shared slices or maps mutated inside `httptest.NewServer`
+  handlers (`pkg/decisionindex`, `cmd`) with a `sync.Mutex`, since wide-option tournament brackets and multi-batch
+  passes invoke upstream handlers concurrently under `go test -race`.
 
 ## Serving image
 - `deploy/cloudrun/server/structured_server.py` is vLLM's upstream example (`structured_server.upstream.py`, kept
