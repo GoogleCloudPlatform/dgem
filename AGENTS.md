@@ -18,6 +18,7 @@ banner, issue-template redirect, `go.mod` `Deprecated` line).
 - `studio/`: Decision Studio (Lit + Vite), embedded into the binary from `studio/dist` via `go:embed`.
 - `examples/`: runnable Go integration examples (Genkit Go v1.14.0 tool-approval interrupts and bulk policy evaluation).
 - `deploy/cloudrun/`: serving image (`Dockerfile`, `entrypoint.sh`, `server/structured_server.py`).
+- `deploy/k8s/`: air-gapped Kubernetes Kustomize base, GPU/PVC overlays, NetworkPolicies, Envoy/OPA & OTel examples, `smoke_test.sh`, and manifest tests.
 - `scripts/`: deploy, build, staging, monitoring and evaluation scripts; `scripts/bench_matrix.py` + `scripts/matrix/`.
 - `docs/` (source) and `docs-site/` (Astro Starlight mirror).
 
@@ -31,7 +32,10 @@ python3 -m unittest deploy/cloudrun/server/test_server_key.py deploy/cloudrun/se
   deploy/cloudrun/server/test_upstream_errors.py deploy/cloudrun/server/test_upstream_keepalive_and_logprobs.py \
   deploy/cloudrun/server/test_predict_route.py deploy/cloudrun/server/test_ready_route.py \
   deploy/cloudrun/server/test_label_sets.py
+python3 -m unittest deploy/k8s/test_k8s_manifests.py deploy/cloudrun/test_airgap_oci.py
+bash -n deploy/k8s/smoke_test.sh
 ```
+CI's `test-matrix` job runs **Python 3.12** with only `scripts/requirements-matrix.txt` (`pyarrow`), so offline deployment and manifest tests (`deploy/k8s/`, `deploy/cloudrun/test_airgap_oci.py`) must remain pure stdlib (with optional `yaml` fallback when PyYAML is available locally). On macOS, run Python serving tests with Python 3.12 rather than system Python 3.9.
 After changing `studio/src/*`: `npm --prefix studio run build && go build -o bin/dgem .`, then
 `rm -rf studio/dist/* && touch studio/dist/.gitkeep` before committing (build output is not tracked).
 
@@ -113,6 +117,7 @@ After changing `studio/src/*`: `npm --prefix studio run build && go build -o bin
   `DGEM_SERVER_KEY`: `pkg/client`, the gateway proxy in `cmd/serve.go` (which never forwards a caller's header),
   `scripts/matrix/net.py` and `scripts/serving_speed.py` (also used by `probe.py` and `contract_diff.py`). A new
   caller of the serving image sends it too. The key is for services, never for people, and is never committed.
+- **Air-gapped & Kubernetes invariants.** `vllm serve` binds strictly to pod-local `127.0.0.1:8000` — never expose port `8000` on Kubernetes Services or container ports so callers cannot bypass `X-DGem-Key` (scrape vLLM `/metrics` only via a pod-local sidecar). Non-loopback in-cluster gateways route via `UPSTREAM_DGEMMA_URL` with `DGEM_DEFAULT_BACKEND=cloudrun`, `DGEM_BACKENDS=cloudrun`, `DGEM_GCP_AUTH=0`, and `DGEM_AIRGAP=1` (`DGEM_LOCAL_URL` is restricted to loopback by `validateLocalBackendURL`). Keep `entrypoint.sh`'s `PYSTATE` heredoc signature (`2` argv + `DGEM_WARMUP_STATE_FILE`) compatible with `test_server_key.py`, and keep shell scripts macOS `/bin/bash` 3.2 safe (`${ARR[@]+"${ARR[@]}"}` for empty arrays under `set -u`).
 - Validate a serving change by running the new image next to the current one and comparing them with
   `scripts/bench_matrix.py run --tier T1 --target current=<url> --target new=<url> --baseline current`
   (T2 with `--confirm` for vLLM upgrades). Results are judged against the noise measured in the same session.
@@ -121,7 +126,9 @@ After changing `studio/src/*`: `npm --prefix studio run build && go build -o bin
 ## Docs
 - Edit `docs/`, then copy to the site with `python3 scripts/docs_sync_page.py <page>`; check with
   `make docs-sync-check`, `python3 scripts/docs_link_check.py` and `pnpm --dir docs-site run build`.
-- When moving a page, add a redirect in `docs-site/astro.config.mjs`.
+- When moving a page, add a redirect in `docs-site/astro.config.mjs`; when adding a new page, register it in the
+  `docs-site/astro.config.mjs` sidebar. Avoid renaming existing headings referenced by other pages
+  (`docs_link_check.py` enforces anchor integrity).
 - How-to pages use placeholders only: `<PROJECT>`, `<PROJECT_NUMBER>`, `<REGION>`, `<ENDPOINT_ID>`,
   `<CLOUD_RUN_URL>`, `<your-dgem-gateway>`. Never commit project IDs, endpoint IDs or internal hostnames.
 - Keep the Studio glossary (`studio/src/components/dgem-concept-visualizer.ts`, `dgem-about-modal.ts`),
