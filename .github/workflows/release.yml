@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Build & Attach Release Archives
@@ -113,22 +117,6 @@ jobs:
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      - name: Clean up stale releases from staging repo
-        run: |
-          set -euo pipefail
-          packages=$(gcloud artifacts packages list \
-            --project="oss-exit-gate-prod" \
-            --location="us" \
-            --repository="dgem--githubreleases" \
-            --format="value(name)" 2>/dev/null || true)
-          for pkg in ${packages}; do
-            gcloud artifacts packages delete "${pkg}" \
-              --project="oss-exit-gate-prod" \
-              --location="us" \
-              --repository="dgem--githubreleases" \
-              --quiet || true
-          done
-
       - name: Stage release archives and trigger OSS Exit Gate
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -139,21 +127,30 @@ jobs:
           umask 077
           MANIFEST_FILE="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
           trap 'rm -f "${MANIFEST_FILE}"' EXIT
-          PKG_VERSION="$(printf '%s' "${RELEASE_TAG#v}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
-          PKG_VERSION="${PKG_VERSION:-0.0.0}"
+          BASE_VER="$(printf '%s' "${RELEASE_TAG#v}" | tr '[:upper:]/+' '[:lower:]--' | sed 's/^[^a-z0-9]*//; s/[^a-z0-9._-]/-/g; s/[^a-z0-9]*$//')"
+          BASE_VER="${BASE_VER:-0.0.0}"
+          STAGING_VER="${BASE_VER}-r${RUN_ID}-${RUN_ATTEMPT}"
           gcloud artifacts generic upload \
             --project=oss-exit-gate-prod \
             --repository=dgem--githubreleases \
             --location=us \
             --package=dgem \
-            --version="${PKG_VERSION}" \
+            --version="${STAGING_VER}" \
             --source-directory=dist/release
-          python3 - <<'PY' > "${MANIFEST_FILE}"
+          STAGING_VER="${STAGING_VER}" python3 - <<'PY' > "${MANIFEST_FILE}"
           import json, os, re
           tag = os.environ['RELEASE_TAG']
+          ver = os.environ['STAGING_VER']
           is_pre = bool(re.search(r'-(alpha|beta|rc|pre|dev)', tag, re.IGNORECASE))
           manifest = {
-              'publish_all': True,
+              'publish_all': False,
+              'publishing_groups': [
+                  {
+                      'packages': [
+                          {'name': 'dgem', 'version': ver}
+                      ]
+                  }
+              ],
               'registry_config': {
                   'github_releases': {
                       'name': f'dgem {tag}',
@@ -166,6 +163,13 @@ jobs:
           }
           print(json.dumps(manifest, indent=2))
           PY
+          MANIFEST_URI="gs://oss-exit-gate-prod-projects-bucket/dgem/githubreleases/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
           unset CLOUDSDK_CORE_PROJECT
-          gcloud storage cp --if-generation-match=0 "${MANIFEST_FILE}" \
-            "gs://oss-exit-gate-prod-projects-bucket/dgem/githubreleases/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          gcloud storage cp --if-generation-match=0 "${MANIFEST_FILE}" "${MANIFEST_URI}"
+          {
+            echo "### OSS Exit Gate release handoff"
+            echo "- Release tag: \`${RELEASE_TAG}\`"
+            echo "- Staged Artifact Registry version: \`${STAGING_VER}\`"
+            echo "- Manifest uploaded: \`${MANIFEST_URI}\`"
+            echo "- Note: Draft GitHub Release creation proceeds asynchronously via OSS Exit Gate (typically 1-3 minutes)."
+          } >> "${GITHUB_STEP_SUMMARY}"
